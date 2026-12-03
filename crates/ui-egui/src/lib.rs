@@ -51,6 +51,8 @@ pub mod io;
 pub mod keymap;
 pub mod layout_migration;
 pub mod menus;
+// air/OS: the touch layout (air/OS Mobile).
+pub mod mobile;
 pub mod native_menu;
 pub mod opening;
 pub mod palette;
@@ -124,6 +126,8 @@ pub(crate) use state::{InputFrame, take_frame_once};
 
 pub struct VectorcraftApp {
     pub session: Session,
+    /// air/OS: the touch layout, while the host shows the mobile view.
+    pub mobile: mobile::Mobile,
     pub ui: UiState,
     pub views: Vec<View>,
     /// The document ([`vectorcraft_engine::DocState::uid`]) each of `views` belonged to at the last

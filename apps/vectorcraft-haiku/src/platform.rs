@@ -280,6 +280,8 @@ impl Platform for Haiku {
 
     fn ime_caret(&mut self, window: WindowId, caret: Option<[f32; 4]>) {
         host::ime_caret(window, caret);
+        // air/OS Mobile: the shell's keyboard comes with a focused text field.
+        host::text_input(window, caret.is_some());
     }
 
     fn ime_stop(&mut self, window: WindowId) {

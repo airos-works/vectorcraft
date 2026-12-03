@@ -73,6 +73,10 @@ pub mod kind {
     pub const MENU: i32 = 19;
     pub const SCREEN_PICK: i32 = 20;
     pub const IME: i32 = 21;
+    /// air/OS Mobile: the main window's presentation changed (`x` 1: mobile, 0: desktop).
+    pub const MOBILE_VIEW: i32 = 22;
+    /// An action sheet's answer: `id` the sheet, `x` the item (-1: Cancel).
+    pub const SHEET_ANSWER: i32 = 23;
 }
 
 /// What an input method's [`kind::IME`] event (its `id`) says: the text being composed (the
@@ -125,6 +129,11 @@ unsafe extern "C" {
     fn vc_clipboard_formats() -> *mut c_char;
     fn vc_host_reveal(path: *const c_char) -> i32;
     fn vc_host_open_file(path: *const c_char) -> i32;
+    fn vc_host_touch_target() -> f32;
+    fn vc_host_mobile_skin(rgba: *mut u8, count: i32, dark: *mut i32) -> i32;
+    fn vc_host_action_sheet(window: i32, sheet: i32, title: *const c_char, items: *const c_char, destructive: i32) -> i32;
+    fn vc_host_toast(window: i32, text: *const c_char);
+    fn vc_host_text_input(window: i32, wanted: i32);
 }
 
 /// Text for C: interior NULs (never in what we pass) are dropped rather than failing.
@@ -602,4 +611,43 @@ pub fn open_file(path: &str) -> bool {
     let p = c(path);
     // SAFETY: a valid C string.
     unsafe { vc_host_open_file(p.as_ptr()) == 0 }
+}
+
+/// air/OS Mobile's touch target (`TargetSize()`), in pixels.
+pub fn touch_target() -> f32 {
+    // SAFETY: reads the system font; no arguments.
+    unsafe { vc_host_touch_target() }
+}
+
+/// Mobile Kit's material colours (`CurrentSkin()`), in the kit's `Skin` order, and whether they
+/// are the dark (graphite) set.
+pub fn mobile_skin() -> (Vec<[u8; 4]>, bool) {
+    const MAX: usize = 64;
+    let mut raw = [0u8; MAX * 4];
+    let mut dark = 0i32;
+    // SAFETY: `raw` holds `MAX` colours of four bytes; the host writes at most that many.
+    let n = unsafe { vc_host_mobile_skin(raw.as_mut_ptr(), MAX as i32, &mut dark) };
+    let n = usize::try_from(n).unwrap_or(0).min(MAX);
+    (raw.chunks_exact(4).take(n).map(|c| [c[0], c[1], c[2], c[3]]).collect(), dark != 0)
+}
+
+/// Shows Mobile Kit's action sheet over `window`; the answer comes back as a
+/// [`kind::SHEET_ANSWER`] event with `sheet` in its `id`.
+pub fn action_sheet(window: i32, sheet: u32, title: &str, items: &[String], destructive: Option<usize>) -> bool {
+    let items = c(&items.iter().map(|i| i.replace('\n', " ")).collect::<Vec<_>>().join("\n"));
+    let destructive = destructive.and_then(|d| i32::try_from(d).ok()).unwrap_or(-1);
+    // SAFETY: the strings live across the call; the host copies them.
+    unsafe { vc_host_action_sheet(window, sheet as i32, c(title).as_ptr(), items.as_ptr(), destructive) != 0 }
+}
+
+/// A short confirmation in the middle of `window` (Mobile Kit's toast).
+pub fn toast(window: i32, text: &str) {
+    // SAFETY: the string lives across the call; the host copies it.
+    unsafe { vc_host_toast(window, c(text).as_ptr()) }
+}
+
+/// Whether a text field has the focus in `window`, so air/OS Mobile's keyboard comes up with it.
+pub fn text_input(window: i32, wanted: bool) {
+    // SAFETY: plain values; the host ignores a window that is gone.
+    unsafe { vc_host_text_input(window, i32::from(wanted)) }
 }

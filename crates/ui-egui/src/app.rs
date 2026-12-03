@@ -58,6 +58,7 @@ impl VectorcraftApp {
         let known = session.documents().iter().map(|d| d.uid).collect();
         Self {
             session,
+            mobile: Default::default(),
             ui: UiState::default(),
             views,
             view_uids,
@@ -478,6 +479,34 @@ impl VectorcraftApp {
         }
     }
 
+    /// The desktop layout's bars, toolbar and dock (the touch layout replaces them: `mobile`).
+    fn desktop_frame(&mut self, ui: &mut egui::Ui, t: &theme::Tokens) {
+        let ctx = ui.ctx().clone();
+        if self.ui.screen_mode < 2 {
+            chrome::app_bar(self, ui);
+            if self.ui.control_bar {
+                chrome::control_bar(self, ui);
+            }
+        }
+        if self.ui.status_bar && self.ui.screen_mode < 3 {
+            chrome::status_bar(self, ui);
+            chrome::hint_bar(self, ui);
+        } else {
+            // Keeps the previous frame's value valid for menus drawn above, before the bars.
+            widgets::set_menu_floor(&ctx, ctx.content_rect().bottom());
+        }
+        if self.ui.toolbar && self.ui.screen_mode < 3 {
+            toolbar::show(self, ui);
+        } else if self.ui.screen_mode < 3 && self.ui.tab_hid.is_none() {
+            // Window › Tools hides the Tools panel alone; Tab hides the toolbars made with New
+            // Toolbar too.
+            toolbar::show_custom(self, ui.ctx());
+        }
+        panels::library_panel::tidy(self);
+        // The canvas and the panels: one docking layout. Tab hides the panels but not the canvas.
+        egui::CentralPanel::default().frame(egui::Frame::NONE.fill(t.pasteboard)).show(ui, |ui| panel_docking::show(self, ui));
+    }
+
     /// Lay out the whole window: the first UI pass of a host iteration sets the UI up (fonts,
     /// theme, image loaders) and takes the input; later passes (a `request_discard` rerun) draw
     /// only.
@@ -521,29 +550,12 @@ impl VectorcraftApp {
         // A selection move released over a panel ends before any panel sees the release (#2826).
         canvas::release_over_panel(self, &ctx);
         let t = theme::Tokens::get(&ctx);
-        if self.ui.screen_mode < 2 {
-            chrome::app_bar(self, ui);
-            if self.ui.control_bar {
-                chrome::control_bar(self, ui);
-            }
-        }
-        if self.ui.status_bar && self.ui.screen_mode < 3 {
-            chrome::status_bar(self, ui);
-            chrome::hint_bar(self, ui);
+        // air/OS Mobile: the touch layout takes the bars', the toolbar's and the dock's place.
+        if self.mobile.is_on() {
+            crate::mobile::frame(self, ui);
         } else {
-            // Keeps the previous frame's value valid for menus drawn above, before the bars.
-            widgets::set_menu_floor(&ctx, ctx.content_rect().bottom());
+            self.desktop_frame(ui, &t);
         }
-        if self.ui.toolbar && self.ui.screen_mode < 3 {
-            toolbar::show(self, ui);
-        } else if self.ui.screen_mode < 3 && self.ui.tab_hid.is_none() {
-            // Window › Tools hides the Tools panel alone; Tab hides the toolbars made with New
-            // Toolbar too.
-            toolbar::show_custom(self, ui.ctx());
-        }
-        panels::library_panel::tidy(self);
-        // The canvas and the panels: one docking layout. Tab hides the panels but not the canvas.
-        egui::CentralPanel::default().frame(egui::Frame::NONE.fill(t.pasteboard)).show(ui, |ui| panel_docking::show(self, ui));
         crate::doc_windows::show(self, &ctx);
         dialogs::show(self, &ctx);
         updates_ui::show(self, &ctx);
