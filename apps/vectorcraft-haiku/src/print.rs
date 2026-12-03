@@ -781,16 +781,17 @@ mod tests {
         assert_eq!(receipt(3, 2, Some(Duplex::LongEdge)), "spooled 4 sheet(s)");
     }
 
-    /// VectorCraft's own print PDF (File › Print, the image placed on its paper) renders: a blue
-    /// image centred on white paper, its ink in one colour strip.
+    /// VectorCraft's own print PDF (File › Print, the artboard placed on its paper) renders: a blue
+    /// artboard centred on white paper, its ink in one colour strip.
     #[test]
     fn a_vectorcraft_print_pdf_rasterises() {
         let mut s = vectorcraft_engine::Session::new();
-        s.execute("file.new", serde_json::json!({"width": 300, "height": 150, "name": "Print Me.psd", "background": "#3366cc"})).unwrap();
+        s.execute("file.new", &serde_json::json!({"width": 300, "height": 150, "name": "Print Me"})).unwrap();
+        s.execute("artboard.setProps", &serde_json::json!({"index": 0, "color": "#3366cc"})).unwrap();
         let dir = std::env::temp_dir().join(format!("vectorcraft-print-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let out = dir.join("page.pdf");
-        s.execute("file.print", serde_json::json!({"output": out.to_str().unwrap(), "paper": "a4"})).unwrap();
+        s.execute("file.print", &serde_json::json!({"path": out.to_str().unwrap(), "settings": {"media": "a4", "autoRotate": false}})).unwrap();
         let pdf = std::fs::read(&out).unwrap();
         let _ = std::fs::remove_dir_all(&dir);
         let mut pages = PdfPages::new(pdf).unwrap();
