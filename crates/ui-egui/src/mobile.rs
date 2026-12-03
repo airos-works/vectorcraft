@@ -95,6 +95,8 @@ pub struct Mobile {
     toasts: Vec<String>,
     next_id: u32,
     pending: Option<(u32, Vec<Action>)>,
+    /// Where a finger draws instead of panning, after the last pass (egui points).
+    direct: Option<Rect>,
 }
 
 impl Mobile {
@@ -118,6 +120,15 @@ impl Mobile {
     /// Whether the touch layout is on.
     pub fn is_on(&self) -> bool {
         self.on
+    }
+
+    /// Where on the window a finger is a mouse rather than a slide that pans (MobileShell's
+    /// direct touch, Mobile Kit 4), in egui points: the canvas while a tool that draws, selects
+    /// or moves is chosen. `None` with the Hand, Zoom and Rotate View tools (a finger pans the
+    /// view), in the document browser, while a dialog or a pop-up covers the canvas, and on the
+    /// desktop.
+    pub fn direct_rect(&self) -> Option<Rect> {
+        if self.on { self.direct } else { None }
     }
 
     /// The action sheets to show, in order.
@@ -194,6 +205,7 @@ fn touch_spacing(ui: &mut Ui, m: &Metrics) {
 /// sheets. Dialogs, progress windows and the like are drawn after it, as on the desktop.
 pub(crate) fn frame(app: &mut VectorcraftApp, ui: &mut Ui) {
     let ctx = ui.ctx().clone();
+    app.mobile.direct = None;
     let full = ui.max_rect();
     let lk = look(app, &ctx, full.width());
     // A document that opened or became active leaves the browser.
@@ -729,6 +741,27 @@ fn canvas(app: &mut VectorcraftApp, ui: &mut Ui, rect: Rect, lk: &Look) {
         app.ui.view.rulers = rulers;
     }
     zoom_buttons(app, ui, rect, lk);
+    app.mobile.direct = direct_rect(ui.ctx(), app.session.tool_id(), rect, lk.m.target * 3.0);
+}
+
+/// The canvas in `rect` for direct touch, unless the tool pans or zooms the view, or a dialog or
+/// a pop-up (whose lists a finger scrolls) is over it: a window or area that covers at least
+/// `big` points of the canvas both ways. Strips over the canvas (the contextual task bar, the
+/// contour bar, the zoom buttons) take taps and drags as a mouse's either way.
+fn direct_rect(ctx: &egui::Context, tool: &str, rect: Rect, big: f32) -> Option<Rect> {
+    if matches!(tool, "hand" | "zoom" | "rotateView") || !rect.is_positive() {
+        return None;
+    }
+    let covered = ctx.memory(|mem| {
+        mem.areas().visible_layer_ids().into_iter().any(|layer| {
+            matches!(layer.order, egui::Order::Middle | egui::Order::Foreground)
+                && mem.area_rect(layer.id).is_some_and(|r| {
+                    let over = r.intersect(rect);
+                    over.width() >= big && over.height() >= big
+                })
+        })
+    });
+    (!covered).then_some(rect)
 }
 
 /// −, fit and + over the canvas's lower right corner.

@@ -44,6 +44,8 @@ pub struct Shell {
     /// The adapter the windows were last drawn with (`None`: the software rasteriser).
     adapter: Option<String>,
     quit: bool,
+    /// The main window's direct touch rectangle as the host has it (logical pixels).
+    direct: Option<[f32; 4]>,
 }
 
 impl Shell {
@@ -117,6 +119,7 @@ impl Shell {
             activate: false,
             adapter,
             quit: false,
+            direct: None,
         })
     }
 
@@ -264,6 +267,13 @@ impl Shell {
         }
         for text in self.app.mobile.take_toasts() {
             host::toast(self.root, &text);
+        }
+        // Where a finger draws on the canvas (Mobile Kit's direct touch), when that changed.
+        let k = self.ctx.pixels_per_point() / self.dev;
+        let rect = self.app.mobile.direct_rect().map(|r| [(r.min.x * k).round(), (r.min.y * k).round(), (r.max.x * k).round() - 1.0, (r.max.y * k).round() - 1.0]);
+        if rect != self.direct {
+            self.direct = rect;
+            host::direct_touch(self.root, rect);
         }
     }
 

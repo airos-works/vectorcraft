@@ -3190,6 +3190,22 @@ vc_host_toast(int32_t id, const char* text)
 }
 
 
+// Where in window `id`'s view a finger draws instead of panning (Mobile Kit 4
+// direct touch: the canvas while a drawing or selection tool is chosen), in
+// the view's coordinates; right < left switches it off. A shell without
+// direct touch ignores it.
+extern "C" void
+vc_host_direct_touch(int32_t id, float left, float top, float right,
+	float bottom)
+{
+	VcWindow* window = LockWindow(id);
+	if (window == NULL)
+		return;
+	BMobileKit::SetDirectTouch(window->View(), BRect(left, top, right, bottom));
+	window->Unlock();
+}
+
+
 // Whether window `id` shows the touch presentation.
 extern "C" int32_t
 vc_host_mobile_view(int32_t id)

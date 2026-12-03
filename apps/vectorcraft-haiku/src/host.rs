@@ -133,6 +133,7 @@ unsafe extern "C" {
     fn vc_host_mobile_skin(rgba: *mut u8, count: i32, dark: *mut i32) -> i32;
     fn vc_host_action_sheet(window: i32, sheet: i32, title: *const c_char, items: *const c_char, destructive: i32) -> i32;
     fn vc_host_toast(window: i32, text: *const c_char);
+    fn vc_host_direct_touch(window: i32, left: f32, top: f32, right: f32, bottom: f32);
     fn vc_host_text_input(window: i32, wanted: i32);
 }
 
@@ -644,6 +645,15 @@ pub fn action_sheet(window: i32, sheet: u32, title: &str, items: &[String], dest
 pub fn toast(window: i32, text: &str) {
     // SAFETY: the string lives across the call; the host copies it.
     unsafe { vc_host_toast(window, c(text).as_ptr()) }
+}
+
+/// Mobile Kit's direct touch (version 4): a finger on `rect` of `window`'s view (logical pixels,
+/// left, top, right, bottom) presses, drags and releases like a mouse instead of scrolling;
+/// `None` switches it off. Ignored by a shell without it.
+pub fn direct_touch(window: i32, rect: Option<[f32; 4]>) {
+    let [l, t, r, b] = rect.unwrap_or([0.0, 0.0, -1.0, -1.0]);
+    // SAFETY: plain values; the host ignores a window that is gone.
+    unsafe { vc_host_direct_touch(window, l, t, r, b) }
 }
 
 /// Whether a text field has the focus in `window`, so air/OS Mobile's keyboard comes up with it.
