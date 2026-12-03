@@ -61,14 +61,14 @@ This independent fork ports [VectorCraft by the ArtCraft team](https://github.co
 <!-- airos-ci:latest-builds:start -->
 ## Latest builds
 
-Built automatically by air/OS CI from commit `725c253` on 2026-11-07 ([all files](https://github.com/airos-works/vectorcraft/releases/tag/latest)).
+Built automatically by air/OS CI from commit `983c8a8` on 2026-12-03 ([all files](https://github.com/airos-works/vectorcraft/releases/tag/latest)).
 
 | Architecture | Package |
 |---|---|
-| arm64 | [vectorcraft-0.21.0.airos1-1-arm64.hpkg](https://github.com/airos-works/vectorcraft/releases/download/latest/vectorcraft-0.21.0.airos1-1-arm64.hpkg) |
-| x86_64 | [vectorcraft-0.21.0.airos1-1-x86_64.hpkg](https://github.com/airos-works/vectorcraft/releases/download/latest/vectorcraft-0.21.0.airos1-1-x86_64.hpkg) |
+| arm64 | [vectorcraft-0.21.0.airos1-4-arm64.hpkg](https://github.com/airos-works/vectorcraft/releases/download/latest/vectorcraft-0.21.0.airos1-4-arm64.hpkg) |
+| x86_64 | [vectorcraft-0.21.0.airos1-4-x86_64.hpkg](https://github.com/airos-works/vectorcraft/releases/download/latest/vectorcraft-0.21.0.airos1-4-x86_64.hpkg) |
 
-Install with `pkgman install <file>`, or copy the file into `/boot/system/packages`. Haiku SDK: x86_64 hrev60207-2472-gb062da1ebf, arm64 hrev60207-2472-gb062da1ebf.
+Install with `pkgman install <file>`, or copy the file into `/boot/system/packages`. Haiku SDK: x86_64 hrev60207-3334-g0f7172b2e8, arm64 hrev60207-3334-g0f7172b2e8.
 <!-- airos-ci:latest-builds:end -->
 
 ## A look around
