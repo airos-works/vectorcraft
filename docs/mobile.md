@@ -1,8 +1,8 @@
 # Mobile view (air/OS Mobile)
 
 When air/OS Mobile (`MobileShell`) is running, or a 2-in-1 is folded into a tablet with the
-shell enabled, VectorCraft's main window fills the screen and switches to a touch layout built
-after Mobile Kit's metal look (the early iPhone and iPad). It is laid out like Affinity Designer
+shell enabled, VectorCraft's main window fills the screen and switches to a touch layout.
+The host uses Mobile Kit version 5. It is laid out like Affinity Designer
 or Vectornator on an iPad: a full-bleed canvas, a tool rail, and the inspector panels as sheets
 on a phone or a side column on a tablet. The desktop layout (its bars, toolbar, docked and
 floating panels, rulers and scroll bars) is left as it was: leaving the mobile view brings it
