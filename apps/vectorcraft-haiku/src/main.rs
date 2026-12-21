@@ -57,7 +57,6 @@ mod shell;
 
 // What the shared `prefs.rs` reaches through `super::`.
 #[cfg(target_os = "haiku")]
-#[cfg(target_os = "haiku")]
 use vectorcraft_ui_egui::VectorcraftApp;
 
 #[cfg(not(target_os = "haiku"))]

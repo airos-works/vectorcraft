@@ -79,4 +79,5 @@ pub(crate) fn take_back_from(logger: &AppLogger) {
 }
 
 #[cfg(test)]
+#[cfg_attr(target_os = "haiku", path = "logging/tests.rs")]
 mod tests;
