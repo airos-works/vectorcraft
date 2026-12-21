@@ -208,7 +208,7 @@ fn id_errors_name_the_command_run() {
         for (given, want) in [
             (json!([999]), "no such object id 999".to_string()),
             (json!([999, layer]), "no such object id 999".to_string()),
-            (json!([ids[0], ids[1], -1]), "invalid object id -1: expected a non-negative integer".to_string()),
+            (json!([ids[0], ids[1], -1]), "`ids` entry 2 is -1, not a non-negative integer object id".to_string()),
             (json!(ids[0]), "ids must be an array of non-negative integer object ids".to_string()),
         ] {
             let mut p = match *cmd {
@@ -257,4 +257,31 @@ fn without_ids_the_selection_is_used_as_before() {
     // Nothing selected and no ids: still disabled.
     s.execute("select.none", &json!({})).unwrap();
     assert!(matches!(s.execute("object.group", &json!({})), Err(EngineError::Disabled(..))));
+}
+
+#[test]
+fn arrange_explicit_ids_respects_locked_artboard_selection() {
+    let (mut s, ids) = doc();
+    let old = ids[0];
+    let outside = s.execute("shape.rectangle", &json!({"x": 440, "y": 20, "width": 20, "height": 20})).unwrap()["id"].as_u64().unwrap();
+    s.execute("artboard.setProps", &json!({"index": 0, "locked": true})).unwrap();
+    let new = s.execute("shape.rectangle", &json!({"x": 50, "y": 20, "width": 20, "height": 20})).unwrap()["id"].as_u64().unwrap();
+    let cmd = "object.arrange.sendToBack";
+
+    let before = s.doc().unwrap().selection.clone();
+    let error = s.execute(cmd, &json!({"ids": [old]})).unwrap_err();
+    assert!(error.to_string().contains("nothing selected"), "{error}");
+    assert_eq!(s.doc().unwrap().selection, before);
+
+    s.execute(cmd, &json!({"ids": [old, new]})).unwrap();
+    let st = s.doc().unwrap();
+    assert_eq!(st.selection.objects.iter().map(|id| id.0).collect::<Vec<_>>(), [new]);
+    let (_, old_index, _) = st.doc.position(NodeId(old)).unwrap();
+    let (_, new_index, _) = st.doc.position(NodeId(new)).unwrap();
+    assert!(new_index < old_index, "the newly selected art moved behind the older art");
+
+    s.execute(cmd, &json!({"ids": [outside]})).unwrap();
+    assert!(s.doc().unwrap().doc.on_locked_artboard(NodeId(new)), "new art becomes protected when the command selects something else");
+    assert!(matches!(s.execute(cmd, &json!({"ids": [new]})), Err(EngineError::Disabled(..))));
+    assert_eq!(s.doc().unwrap().selection.objects, [NodeId(outside)]);
 }

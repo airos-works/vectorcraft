@@ -14,4 +14,4 @@ if [[ -n $CRAFT_FONTS_DIR ]]; then
 	export CRAFT_FONTS_REQUIRED=1
 fi
 VECTORCRAFT_BUILD_SHA=${VECTORCRAFT_BUILD_SHA:-$(git rev-parse HEAD 2>/dev/null || echo dev)} \
-	cargo build --locked --release --target x86_64-unknown-haiku -Zbuild-std=std,panic_abort -j "${JOBS:-4}" -p vectorcraft-haiku "$@"
+	cargo build --locked --release --target x86_64-unknown-haiku -Zbuild-std=std,panic_abort -j "${JOBS:-4}" -p vectorcraft-haiku -p vectorcraft-cli "$@"

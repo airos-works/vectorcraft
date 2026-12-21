@@ -4,7 +4,10 @@
 //! 1. **Distance**: an exact Euclidean distance transform in each blob crop gives each pixel
 //!    its distance to the nearest pixel outside the blob.
 //! 2. **Lines**: an 8-connected component whose widest point (twice its largest distance, less
-//!    one) is within the stroke width is a line; wider ones stay filled areas.
+//!    one) is within the stroke width is a line. A wider one keeps as its area every disc wider
+//!    than the stroke width that fits in it; each piece outside those discs that reaches out of
+//!    them at least one and a half times its own width (and 3 px) is a thin feature of it, and a
+//!    line, whose end at the area goes to the cut, its cap reaching into the area.
 //! 3. **Skeleton**: Guo–Hall thins the crop to one pixel, preserving diagonal ends, then
 //!    staircase corners that don't connect anything are dropped.
 //! 4. **Graph**: runs of skeleton pixels between ends and junctions (touching junction pixels
@@ -23,13 +26,314 @@
 
 mod distance;
 mod graph;
+#[cfg(test)]
+mod mask_tests;
+mod source;
 mod thin;
 
-use vectorcraft_geom::{PathData, Point};
+use craft_geom::{PathData, Point};
 
 use crate::Raster;
 use crate::fit;
 use crate::logo::Style;
+
+/// A fitted branch of a binary shape's medial skeleton, in mask-pixel coordinates.
+#[derive(Clone, Debug)]
+pub struct CenterlineBranch {
+    pub path: PathData,
+    /// Mean diameter along the recovered branch, in pixels.
+    pub width: f64,
+    /// Normalized arc positions and diameter factors relative to `width` (empty for closed rings).
+    pub widths: Vec<(f64, f64)>,
+    /// Effective projecting-square caps. A disagreement requires two classified free ends.
+    pub square_ends: [bool; 2],
+    /// A source-supported sharp turn was pinned in the fit.
+    pub sharp_corner: bool,
+    /// Ends placed one local radius inside a source face found by probing the mask.
+    faced: [bool; 2],
+    /// Anchor index and fitted arc fraction at a validated straight, constant-width seam.
+    seam: Option<(usize, f64)>,
+}
+
+impl CenterlineBranch {
+    /// Move each end recovered at a source face so that a stroke of the one mean `width` ends at
+    /// that face. A projecting cap reaches half the stroke's width past the path, and the path
+    /// was placed for the diameter recovered at the end. For a stroke that keeps `widths`, leave
+    /// the path as it is.
+    pub fn seat_ends_for_uniform_width(&mut self) {
+        let Some(sub) = self.path.subpaths.first_mut().filter(|sub| !sub.closed) else { return };
+        let factors = [self.widths.first(), self.widths.last()];
+        for (end, factor) in factors.into_iter().enumerate() {
+            if let Some(&(_, factor)) = factor
+                && self.faced[end]
+            {
+                move_end(sub, end == 1, (factor - 1.0) * self.width * 0.5);
+            }
+        }
+    }
+
+    /// Divide a mixed-cap branch at its validated seam. Both pieces keep the base diameter.
+    /// The profile is split through a plateau with equal knots on either side. The zero
+    /// Hermite slopes at those knots and the seam are invariant under either affine remap.
+    pub fn split_mixed(mut self, mut cancelled: impl FnMut() -> bool) -> Result<Option<[Self; 2]>, crate::TraceError> {
+        let Some((index, t)) = self.seam.take() else { return Ok(None) };
+        if cancelled() {
+            return Err(crate::TraceError::Cancelled);
+        }
+        let Some(sub) = self.path.subpaths.first_mut() else { return Ok(None) };
+        let Some(seam_anchor) = sub.anchors.get(index).copied() else { return Ok(None) };
+        let mut tail = sub.anchors.drain(index..).collect::<Vec<_>>();
+        sub.anchors.push(seam_anchor);
+        if let Some(anchor) = sub.anchors.last_mut() {
+            anchor.h_out = anchor.p;
+        }
+        if let Some(anchor) = tail.first_mut() {
+            anchor.h_in = anchor.p;
+        }
+
+        let knot = self.widths.partition_point(|&(u, _)| u < t);
+        let mut right_widths = self.widths.split_off(knot);
+        let Some(&(u, f)) = right_widths.first() else { return Ok(None) };
+        let plateau = self.widths.last().zip(right_widths.get(1)).is_some_and(|(a, b)| a.1 == f && b.1 == f);
+        if !plateau || u != t || t <= 0.0 || t >= 1.0 {
+            return Ok(None);
+        }
+        self.widths.push((t, f));
+        for (i, (u, _)) in self.widths.iter_mut().enumerate() {
+            if i.is_multiple_of(64) && cancelled() {
+                return Err(crate::TraceError::Cancelled);
+            }
+            *u /= t;
+        }
+        for (i, (u, _)) in right_widths.iter_mut().enumerate() {
+            if i.is_multiple_of(64) && cancelled() {
+                return Err(crate::TraceError::Cancelled);
+            }
+            *u = (*u - t) / (1.0 - t);
+        }
+        let [a, b] = self.square_ends;
+        self.square_ends = [a; 2];
+        let [left_faced, right_faced] = self.faced;
+        self.faced = [left_faced, false];
+        let right = Self {
+            path: PathData::single(craft_geom::SubPath::new(tail, false)),
+            width: self.width,
+            widths: right_widths,
+            square_ends: [b; 2],
+            sharp_corner: self.sharp_corner,
+            faced: [false, right_faced],
+            seam: None,
+        };
+        Ok(Some([self, right]))
+    }
+}
+
+/// Lengthen an open subpath past its first (or `last`) anchor along its end segment, or shorten
+/// it when `by` is negative. The end segment of a recovered end is a straight line. Shortening
+/// stops where the path leaves that line, which keeps the end's direction and every corner.
+fn move_end(sub: &mut craft_geom::SubPath, last: bool, by: f64) {
+    use kurbo::{ParamCurve, ParamCurveArclen};
+
+    let n = sub.anchors.len();
+    if n < 2 || !sub.segment_is_line(if last { n - 2 } else { 0 }) {
+        return;
+    }
+    let (tip, from) = if last { (sub.anchors[n - 1].p, sub.anchors[n - 2].p) } else { (sub.anchors[0].p, sub.anchors[1].p) };
+    let length = tip.distance(from);
+    if length <= 1e-6 {
+        return;
+    }
+    let outward = (tip - from) / length;
+    if by >= 0.0 {
+        sub.anchors[if last { n - 1 } else { 0 }] = craft_geom::Anchor::corner(tip + outward * by);
+        return;
+    }
+    // Curve fitting may leave the axis of a straight run by about a pixel.
+    let on_axis = |curve: kurbo::CubicBez| [curve.p1, curve.p2, curve.p3, curve.p0].iter().all(|&p| (p - tip).cross(outward).abs() <= 1.5);
+    let mut excess = -by;
+    while sub.anchors.len() >= 2 {
+        let n = sub.anchors.len();
+        let (end, next, segment) = if last { (n - 1, n - 2, n - 2) } else { (0, 1, 0) };
+        let curve = sub.segment(segment);
+        let line = sub.segment_is_line(segment);
+        let length = if line { curve.p0.distance(curve.p3) } else { curve.arclen(1e-4) };
+        if excess >= length - 1e-6 && (n == 2 || !on_axis(sub.segment(if last { n - 3 } else { 1 }))) {
+            excess = (length - 1.0).max(length * 0.5);
+        }
+        if excess >= length - 1e-6 {
+            sub.anchors.drain(if last { end..n } else { 0..1 });
+            let n = sub.anchors.len();
+            let anchor = &mut sub.anchors[if last { n - 1 } else { 0 }];
+            let p = anchor.p;
+            if last {
+                anchor.h_out = p;
+            } else {
+                anchor.h_in = p;
+            }
+            excess -= length;
+            continue;
+        }
+        if line {
+            let t = excess / length;
+            let p = if last { curve.p3.lerp(curve.p0, t) } else { curve.p0.lerp(curve.p3, t) };
+            sub.anchors[end] = craft_geom::Anchor::corner(p);
+        } else if last {
+            let cut = curve.subsegment(0.0..curve.inv_arclen(length - excess, 1e-4));
+            sub.anchors[next].h_out = cut.p1;
+            sub.anchors[end] = craft_geom::Anchor { h_in: cut.p2, ..craft_geom::Anchor::corner(cut.p3) };
+        } else {
+            let cut = curve.subsegment(curve.inv_arclen(excess, 1e-4)..1.0);
+            sub.anchors[next].h_in = cut.p2;
+            sub.anchors[end] = craft_geom::Anchor { h_out: cut.p1, ..craft_geom::Anchor::corner(cut.p0) };
+        }
+        return;
+    }
+}
+
+/// Fit the medial skeleton of a binary mask. The caller chooses the pixel size in document
+/// units. `tolerance` and `minimum_branch_length` are in pixels. Closed skeleton rings retain
+/// their topology. Short terminal branches are pruned shortest first, rejoining runs as side
+/// branches are removed. Only runs at original line ends are eligible.
+pub fn mask_centerlines(
+    mask: &[bool],
+    width: usize,
+    height: usize,
+    tolerance: f64,
+    minimum_branch_length: f64,
+) -> Result<Vec<CenterlineBranch>, crate::TraceError> {
+    mask_centerlines_watched(mask, width, height, tolerance, minimum_branch_length, || false)
+}
+
+/// Extract centerlines with cooperative cancellation between stages, thinning rounds and branches.
+pub fn mask_centerlines_watched(
+    mask: &[bool],
+    width: usize,
+    height: usize,
+    tolerance: f64,
+    minimum_branch_length: f64,
+    mut cancel_requested: impl FnMut() -> bool,
+) -> Result<Vec<CenterlineBranch>, crate::TraceError> {
+    // The watched passes can stop on cancellation or an internal error. Preserve a cancellation
+    // they observed so the next poll can distinguish those outcomes.
+    let mut cancellation_seen = false;
+    let mut cancelled = || {
+        cancellation_seen = cancellation_seen || cancel_requested();
+        cancellation_seen
+    };
+    let invalid = || crate::TraceError::Decode("invalid centerline mask or fitting parameters".into());
+    let n = width.checked_mul(height).filter(|&n| n > 0 && n <= 4_000_000 && n == mask.len()).ok_or_else(invalid)?;
+    if !tolerance.is_finite() || tolerance <= 0.0 || !minimum_branch_length.is_finite() || minimum_branch_length < 0.0 {
+        return Err(invalid());
+    }
+    if !mask.iter().any(|&on| on) {
+        return Ok(vec![]);
+    }
+    let complex = || crate::TraceError::TooComplex { max: 200_000 };
+    let mut grid = Grid::from_mask(mask, width, height).ok_or_else(complex)?;
+    if grid.on.len() > n.saturating_mul(4).max(16) {
+        return Err(complex());
+    }
+    if cancelled() {
+        return Err(crate::TraceError::Cancelled);
+    }
+    let distances = distance::squared_watched(&grid.on, grid.w, grid.h, &mut cancelled);
+    if cancelled() {
+        return Err(crate::TraceError::Cancelled);
+    }
+    let distances = distances.ok_or_else(complex)?;
+    if !thin::thin_watched(&mut grid, &mut cancelled) {
+        return Err(crate::TraceError::Cancelled);
+    }
+    if grid.on.iter().enumerate().any(|(i, &on)| on && grid.degree(i) == 0) {
+        return Err(crate::TraceError::Decode("a component is too small to have a centerline".into()));
+    }
+    let graph = graph::build_watched(&grid, &distances, &mut cancelled);
+    if cancelled() {
+        return Err(crate::TraceError::Cancelled);
+    }
+    let mut graph = graph.ok_or_else(complex)?;
+    if graph.nodes.len() > 512 {
+        return Err(crate::TraceError::TooComplex { max: 512 });
+    }
+    if graph.branches.len() > 1024 {
+        return Err(crate::TraceError::TooComplex { max: 1024 });
+    }
+    let simplified = graph.simplify_watched(width.max(height) as f64, &mut cancelled);
+    if cancelled() {
+        return Err(crate::TraceError::Cancelled);
+    }
+    simplified.ok_or_else(complex)?;
+    let components = branch_component_count(&graph).ok_or_else(complex)?;
+    // An endpoint exposed by cleanup of raster corner spurs can be a real terminal.
+    // A former attachment exposed by the caller's length filter is not terminal evidence.
+    let terminal_degrees = graph.degrees().ok_or_else(complex)?;
+    let pruned = graph.drop_short_terminals(minimum_branch_length, &mut cancelled);
+    if cancelled() {
+        return Err(crate::TraceError::Cancelled);
+    }
+    pruned.ok_or_else(complex)?;
+    // Removing a terminal branch cannot split a component, and joining runs preserves connectivity.
+    if branch_component_count(&graph).ok_or_else(complex)? < components {
+        return Err(crate::TraceError::Decode("every branch of a component is shorter than the minimum branch length; lower it".into()));
+    }
+    let style = Style { tol: tolerance, max_dev: tolerance.max(0.5), snap: false, restore: None, ..Style::default() };
+    let mut result = vec![];
+    let mut anchors = 0usize;
+    let mut ink = source::Ink::new(mask, width, &mut cancelled);
+    for branch in graph.branches {
+        ink.checkpoint()?;
+        let free = branch.ends.map(|end| end.is_some_and(|i| terminal_degrees[i] == 1));
+        let mut width = 0.0;
+        for (i, &d) in branch.d.iter().enumerate() {
+            if i.is_multiple_of(256) {
+                ink.checkpoint()?;
+            }
+            width += (2.0 * d - 1.0).max(1.0);
+        }
+        width /= branch.d.len().max(1) as f64;
+        let geometry = source::recover(&mut ink, &branch, free, width)?;
+        let line = source::fit(&mut ink, geometry, branch.closed, width, &style)?;
+        // A mixed branch that can split will duplicate just its seam anchor.
+        anchors = anchors.checked_add(line.path.anchor_count() + usize::from(line.seam.is_some())).filter(|&n| n <= 200_000).ok_or_else(complex)?;
+        result.push(line);
+    }
+    if cancelled() {
+        return Err(crate::TraceError::Cancelled);
+    }
+    Ok(result)
+}
+
+/// Branches that share a node are in one component. A branch with no nodes is a component of its own.
+fn branch_component_count(graph: &graph::Graph) -> Option<usize> {
+    fn root(parent: &mut [usize], mut i: usize) -> Option<usize> {
+        while *parent.get(i)? != i {
+            let up = *parent.get(*parent.get(i)?)?;
+            *parent.get_mut(i)? = up;
+            i = up;
+        }
+        Some(i)
+    }
+    let mut parent: Vec<usize> = (0..graph.nodes.len()).collect();
+    for branch in &graph.branches {
+        if let [Some(a), Some(b)] = branch.ends {
+            let (a, b) = (root(&mut parent, a)?, root(&mut parent, b)?);
+            *parent.get_mut(a)? = b;
+        }
+    }
+    let mut seen = vec![false; graph.nodes.len()];
+    let mut count = 0;
+    for branch in &graph.branches {
+        if let Some(&node) = branch.ends.iter().flatten().next() {
+            let seen = seen.get_mut(root(&mut parent, node)?)?;
+            if *seen {
+                continue;
+            }
+            *seen = true;
+        }
+        count += 1;
+    }
+    Some(count)
+}
 
 /// One line of a colour layer: its centre lines and the width to stroke them with.
 pub(crate) struct Line {
@@ -57,7 +361,9 @@ pub(crate) fn lines(
     style: &Style,
 ) -> (Vec<bool>, Vec<Line>) {
     let mut out = vec![];
-    let Some(n) = w.checked_mul(h).filter(|&n| n > 0 && n as u64 <= crate::MAX_PIXELS && n == labels.len()) else { return (vec![], out) };
+    let Some(n) = w.checked_mul(h).filter(|&n| n > 0 && n as u64 <= crate::MAX_PIXELS && n == labels.len()) else {
+        return (vec![], out);
+    };
     let mut thin = vec![false; n];
     if w == 0 || h == 0 || !max_width.is_finite() || max_width <= 0.0 || !ink.iter().all(|v| v.is_finite()) {
         return (thin, out);
@@ -88,23 +394,126 @@ pub(crate) fn lines(
                 }
             }
         }
-        let Some(g) = Grid::from_component(&comp, w) else { continue };
-        let Some(left) = cells_left.checked_sub(g.w.saturating_mul(g.h)) else { break };
-        cells_left = left;
-        let Some(dt) = distance::squared(&g.on, g.w, g.h) else { continue };
-        let widest = 2.0 * f64::from(dt.iter().copied().fold(0.0f32, f32::max)).sqrt() - 1.0;
-        if widest > max_width {
+        let Some(g) = Grid::from_component(&comp, w) else {
             continue;
-        }
-        let Some(line) = trace_line(g, &dt, comp.len(), max_width, img, ink, style) else { continue };
-        for &i in &comp {
-            if let Some(v) = thin.get_mut(i) {
-                *v = true;
+        };
+        let Some(left) = cells_left.checked_sub(g.w.saturating_mul(g.h)) else {
+            break;
+        };
+        cells_left = left;
+        let Some(dt) = distance::squared(&g.on, g.w, g.h) else {
+            continue;
+        };
+        let widest = 2.0 * f64::from(dt.iter().copied().fold(0.0f32, f32::max)).sqrt() - 1.0;
+        let found = if widest > max_width {
+            // A wider shape keeps its wide part as an area; its thin features are lines.
+            arm_lines(&g, &dt, w, max_width, img, ink, style, &mut cells_left)
+        } else {
+            trace_line(g, &dt, comp.len(), max_width, img, ink, style, None).map(|line| (comp, line)).into_iter().collect()
+        };
+        for (pixels, line) in found {
+            for &i in &pixels {
+                if let Some(v) = thin.get_mut(i) {
+                    *v = true;
+                }
             }
+            out.push(line);
         }
-        out.push(line);
     }
     (thin, out)
+}
+
+/// The thin features of component `g` (wider than `max_width` somewhere; `dt` its distances), traced
+/// as lines, each with its pixels (indices of the `w`-wide image). A feature that cannot be traced, or
+/// past the work left in `cells_left`, stays part of the area.
+#[allow(clippy::too_many_arguments)]
+fn arm_lines(
+    g: &Grid,
+    dt: &[f32],
+    w: usize,
+    max_width: f64,
+    img: &Raster,
+    ink: [f64; 3],
+    style: &Style,
+    cells_left: &mut usize,
+) -> Vec<(Vec<usize>, Line)> {
+    let mut out = vec![];
+    for arm in arms(g, dt, w, max_width).unwrap_or_default() {
+        let pixels: Vec<usize> = arm.iter().map(|&(i, _)| i).collect();
+        let Some(ag) = Grid::from_component(&pixels, w) else {
+            continue;
+        };
+        let Some(left) = cells_left.checked_sub(ag.w.saturating_mul(ag.h)) else {
+            break;
+        };
+        *cells_left = left;
+        let mut cut = vec![false; ag.on.len()];
+        for &(i, at_cut) in &arm {
+            if let Some(c) = ag.index(i, w).and_then(|k| cut.get_mut(k)) {
+                *c = at_cut;
+            }
+        }
+        let Some(adt) = distance::squared(&ag.on, ag.w, ag.h) else {
+            continue;
+        };
+        if 2.0 * f64::from(adt.iter().copied().fold(0.0f32, f32::max)).sqrt() - 1.0 > max_width {
+            continue;
+        }
+        if let Some(line) = trace_line(ag, &adt, pixels.len(), max_width, img, ink, style, Some(&cut)) {
+            out.push((pixels, line));
+        }
+    }
+    out
+}
+
+/// The thin features of component `g`, which is wider than `max_width` somewhere (`dt` its squared
+/// distances to the paper): the pieces of it that lie outside every disc wider than `max_width`
+/// that fits in it (the component opened by such a disc) and reach out of those discs at least one
+/// and a half times their own width (and 3 px). The rest, with the slivers and corners the discs
+/// leave, is the area. Each piece is a list of its pixels (indices of the `w`-wide image), each
+/// marked when it touches the area (where the line is cut from it).
+fn arms(g: &Grid, dt: &[f32], w: usize, max_width: f64) -> Option<Vec<Vec<(usize, bool)>>> {
+    let r = (max_width + 1.0) / 2.0;
+    let seeds: Vec<bool> = dt.iter().map(|&d| f64::from(d) > r * r).collect();
+    let near = distance::to_seeds(&seeds, g.w, g.h)?;
+    drop(seeds);
+    // (Half a pixel more than the discs' radius, so pixels the discs cut through are area.)
+    let cover = r + 0.5;
+    let rest = |i: usize| g.on.get(i) == Some(&true) && near.get(i).is_some_and(|&d| f64::from(d) > cover * cover);
+    let mut seen = vec![false; g.on.len()];
+    let (mut out, mut stack) = (vec![], vec![]);
+    for start in g.interior() {
+        if !rest(start) || seen.get(start).copied().unwrap_or(true) {
+            continue;
+        }
+        let mut piece = vec![];
+        *seen.get_mut(start)? = true;
+        stack.push(start);
+        while let Some(i) = stack.pop() {
+            let mut at_cut = false;
+            for j in g.neighbours(i) {
+                if !rest(j) {
+                    at_cut = true;
+                } else if !seen.get(j).copied().unwrap_or(true) {
+                    *seen.get_mut(j)? = true;
+                    stack.push(j);
+                }
+            }
+            piece.push((i, at_cut));
+        }
+        let deepest = piece.iter().filter_map(|&(i, _)| dt.get(i)).copied().fold(0.0f32, f32::max);
+        let width = (2.0 * f64::from(deepest).sqrt() - 1.0).max(1.0);
+        let farthest = piece.iter().filter_map(|&(i, _)| near.get(i)).copied().fold(0.0f32, f32::max);
+        if f64::from(farthest).sqrt() - cover < (1.5 * width).max(3.0) {
+            continue;
+        }
+        let image = |i: usize| {
+            let (x, y) = (usize::try_from(g.x0 + (i % g.w) as i64).ok()?, usize::try_from(g.y0 + (i / g.w) as i64).ok()?);
+            y.checked_mul(w)?.checked_add(x)
+        };
+        out.push(piece.into_iter().map(|(i, at_cut)| Some((image(i)?, at_cut))).collect::<Option<Vec<_>>>()?);
+    }
+    Some(out)
 }
 
 /// The 8 neighbours of pixel `i` inside the `w` × `h` image.
@@ -155,13 +564,29 @@ impl Grid {
         }
         Some(g)
     }
-    #[cfg(test)]
     fn from_mask(mask: &[bool], w: usize, h: usize) -> Option<Self> {
         if w.checked_mul(h)? != mask.len() {
             return None;
         }
         let comp: Vec<_> = mask.iter().enumerate().filter_map(|(i, &on)| on.then_some(i)).collect();
         Self::from_component(&comp, w)
+    }
+    /// The grid index of pixel `i` of the `image_width`-wide image, when the grid holds it.
+    fn index(&self, i: usize, image_width: usize) -> Option<usize> {
+        let (x, y) = (i64::try_from(i % image_width.max(1)).ok()? - self.x0, i64::try_from(i / image_width.max(1)).ok()? - self.y0);
+        let (x, y) = (usize::try_from(x).ok()?, usize::try_from(y).ok()?);
+        (x < self.w && y < self.h).then(|| y * self.w + x)
+    }
+    /// Whether a pixel `cut` marks (`cut` is laid out as the grid) has its center within `radius` of
+    /// `p` (image coordinates).
+    fn near_cut(&self, cut: &[bool], p: Point, radius: f64) -> bool {
+        if !p.x.is_finite() || !p.y.is_finite() || !radius.is_finite() {
+            return false;
+        }
+        let (cx, cy) = (p.x - self.x0 as f64 - 0.5, p.y - self.y0 as f64 - 0.5);
+        let span = |c: f64, n: usize| ((c - radius).floor().max(0.0) as usize, ((c + radius).ceil().max(0.0) as usize).min(n.saturating_sub(1)));
+        let ((x0, x1), (y0, y1)) = (span(cx, self.w), span(cy, self.h));
+        (y0..=y1).any(|y| (x0..=x1).any(|x| (x as f64 - cx).hypot(y as f64 - cy) <= radius && cut.get(y * self.w + x).copied().unwrap_or(false)))
     }
     fn offsets(&self) -> [isize; 8] {
         let w = self.w as isize;
@@ -193,8 +618,20 @@ impl Grid {
     }
 }
 
-/// The centre lines of one line component (pixel indices of the `w`-wide image).
-fn trace_line(mut g: Grid, dist: &[f32], pixels: usize, max_width: f64, img: &Raster, ink: [f64; 3], style: &Style) -> Option<Line> {
+/// The center lines of one line component (pixel indices of the `w`-wide image). `cut`, for a thin
+/// feature of a wider shape, marks (in `g`) its pixels that touch the shape's area: an end there is
+/// not an end of the ink, and goes to the cut, its cap reaching into the area.
+#[allow(clippy::too_many_arguments)]
+fn trace_line(
+    mut g: Grid,
+    dist: &[f32],
+    pixels: usize,
+    max_width: f64,
+    img: &Raster,
+    ink: [f64; 3],
+    style: &Style,
+    cut: Option<&[bool]>,
+) -> Option<Line> {
     thin::thin(&mut g);
     let mut graph = graph::build(&g, dist)?;
     graph.simplify(max_width)?;
@@ -238,7 +675,9 @@ fn trace_line(mut g: Grid, dist: &[f32], pixels: usize, max_width: f64, img: &Ra
                 continue;
             }
             let upright = d.x.abs() >= d.y.abs();
-            let Some(across) = ink.across(*old.get(i)?, upright) else { continue };
+            let Some(across) = ink.across(*old.get(i)?, upright) else {
+                continue;
+            };
             *r.pts.get_mut(i)? = *old.get(i)? + if upright { kurbo::Vec2::new(0.0, across.middle) } else { kurbo::Vec2::new(across.middle, 0.0) };
             widths.push(across.width * if upright { d.x.abs() } else { d.y.abs() } / d.hypot());
             read += 1;
@@ -259,7 +698,9 @@ fn trace_line(mut g: Grid, dist: &[f32], pixels: usize, max_width: f64, img: &Ra
                 continue;
             }
             let n = r.pts.len();
-            let at = |i: usize| if k == 0 { i.min(n - 1) } else { n - 1 - i.min(n - 1) };
+            let at = |i: usize| {
+                if k == 0 { i.min(n - 1) } else { n - 1 - i.min(n - 1) }
+            };
             // The last points of a wide line's skeleton turn towards a corner of its end: the end
             // lies where the line was going a width back, and they are put on that line.
             let back = (width.round().clamp(0.0, n as f64) as usize + 2).max(3);
@@ -268,7 +709,9 @@ fn trace_line(mut g: Grid, dist: &[f32], pixels: usize, max_width: f64, img: &Ra
             // to a few degrees at best, less without anti-aliasing, and an end already on it is
             // better left where it is.)
             let before = inner - *r.pts.get(at(2 * back))?;
-            let wide = width >= 3.0 && n > 2 * back && before.cross(tip - inner).abs() > (0.25 * width).max(1.0) * before.hypot();
+            // (At a cut from a wider shape, where the skeleton turns along the cut.)
+            let joined = cut.is_some_and(|cut| g.near_cut(cut, tip, width / 2.0 + 1.5));
+            let wide = width >= 3.0 && n > 2 * back && (joined || before.cross(tip - inner).abs() > (0.25 * width).max(1.0) * before.hypot());
             let d = if wide { before } else { tip - inner };
             if d.hypot() < 1e-9 {
                 continue;
@@ -282,6 +725,11 @@ fn trace_line(mut g: Grid, dist: &[f32], pixels: usize, max_width: f64, img: &Ra
                 }
             }
             let tip = on_line(tip);
+            if joined {
+                // The skeleton stops about half a width short of the cut.
+                *r.pts.get_mut(at(0))? = tip + along * (width / 2.0 + 0.5);
+                continue;
+            }
             let reach = ink.beyond(tip, along);
             if width >= 3.0 {
                 let aside = kurbo::Vec2::new(-along.y, along.x) * (0.35 * width);

@@ -2,10 +2,10 @@
 //! colour field clipped to the shape (or the stroke's outline), and the SVG reads back looking as
 //! the canvas paints it.
 
+use craft_geom::{Affine, FillRule, Point, Rect, shapes};
 use vectorcraft_color::freeform::spread_scale;
 use vectorcraft_color::{Color, Freeform, FreeformPoint, Gradient, GradientKind, GradientPaint, Paint};
-use vectorcraft_doc::{Appearance, AppearanceItem, Document, Node, NodeId, NodeKind};
-use vectorcraft_geom::{Point, Rect, shapes};
+use vectorcraft_doc::{Appearance, AppearanceItem, CharStyle, Document, LineJoin, Node, NodeId, NodeKind, StrokeAlign, TextObject};
 use vectorcraft_svg::{ExportOptions, ImageMode, export_full, import};
 use vectorcraft_testkit::format::base64_decode;
 use vectorcraft_testkit::raster::{assert_similar, render_artboard};
@@ -38,7 +38,31 @@ fn doc_with(mut n: Node) -> Document {
 /// The data of the one embedded PNG.
 fn png_of(svg: &str) -> image::RgbaImage {
     let data = svg.split("data:image/png;base64,").nth(1).expect("an embedded PNG").split('"').next().unwrap();
-    image::load_from_memory(&base64_decode(data).unwrap()).unwrap().to_rgba8()
+    let decoded = craft_image_codecs::decode(&base64_decode(data).unwrap()).unwrap();
+    image::RgbaImage::from_raw(decoded.width(), decoded.height(), decoded.to_rgba8()).unwrap()
+}
+
+#[test]
+fn freeform_points_that_share_a_model_are_written_as_their_mix() {
+    let mid = |a: Color, b: Color| {
+        let p = |x, c| FreeformPoint::new(Point::new(x, 80.0), c);
+        let mut g = GradientPaint::new(Gradient { kind: GradientKind::Freeform, ..Default::default() });
+        g.freeform = Some(Freeform { points: vec![p(40.0, a), p(160.0, b)], ..Default::default() });
+        let shape = shapes::rectangle(Rect::new(20.0, 20.0, 180.0, 140.0));
+        let d = doc_with(Node::path(NodeId(0), shape, Appearance::basic(Paint::Gradient(Box::new(g)), Paint::None, 0.0)));
+        let png = png_of(&export_full(&d, &ExportOptions::default(), None).svg);
+        png.get_pixel(png.width() / 2, png.height() / 2).0
+    };
+    let near = |got: [u8; 4], want: [u8; 4]| got.iter().zip(want).all(|(g, w)| g.abs_diff(w) <= 3);
+    let got = mid(Color::cmyk(1.0, 0.0, 0.0, 0.0), Color::cmyk(0.0, 0.0, 0.0, 1.0));
+    let want = Color::cmyk(0.5, 0.0, 0.0, 0.5).to_rgba8(1.0);
+    assert!(near(got, want), "CMYK: {got:?} vs {want:?}");
+    let got = mid(Color::lab(90.0, -60.0, 40.0), Color::lab(30.0, 60.0, -40.0));
+    let want = Color::lab(60.0, 0.0, 0.0).to_rgba8(1.0);
+    assert!(near(got, want), "Lab: {got:?} vs {want:?}");
+    let got = mid(Color::rgb(1.0, 0.0, 0.0), Color::rgb(0.0, 0.0, 1.0));
+    let want = Color::rgb(0.5, 0.0, 0.5).to_rgba8(1.0);
+    assert!(near(got, want), "RGB: {got:?} vs {want:?}");
 }
 
 #[test]
@@ -76,17 +100,69 @@ fn a_freeform_fill_is_an_image_clipped_to_the_shape() {
 
 #[test]
 fn a_freeform_stroke_is_an_image_clipped_to_the_stroke_outline() {
-    let shape = shapes::rectangle(Rect::new(40.0, 40.0, 160.0, 120.0));
+    for align in [StrokeAlign::Center, StrokeAlign::Inside] {
+        let shape = shapes::rectangle(Rect::new(40.0, 40.0, 160.0, 120.0));
+        let mut ap = Appearance::basic(Paint::solid(Color::WHITE), freeform(), 16.0);
+        if let Some(AppearanceItem::Stroke(s)) = ap.items.get_mut(1) {
+            (s.opacity, s.align) = (0.8, align);
+        }
+        let region = vectorcraft_effects::stroke::outline_region(&shape, FillRule::NonZero, ap.stroke().unwrap());
+        let d = doc_with(Node::path(NodeId(0), shape, ap));
+        let svg = export_full(&d, &ExportOptions::default(), None).svg;
+        assert_eq!(svg.matches("<image ").count(), 1, "{align:?}: {svg}");
+        assert!(svg.contains("opacity=\"0.8\"") && !svg.contains("linearGradient"), "{align:?}: {svg}");
+        // The outline is already on its side: no second clip or mask for the alignment.
+        assert_eq!((svg.matches("<clipPath").count(), svg.matches("<mask").count()), (1, 0), "{align:?}: {svg}");
+        let back = import(&svg).unwrap();
+        // The clip, which paints nothing itself, is the one clean path that Outline Stroke makes.
+        let mut clip = vec![];
+        back.walk(|n| {
+            if let (Some(path), true) = (n.path_data(), n.appearance.items.iter().all(|i| i.paint().is_none())) {
+                clip.extend(path.subpaths.iter().map(|s| s.anchors.len()));
+            }
+        });
+        assert_eq!(clip, region.subpaths.iter().map(|s| s.anchors.len()).collect::<Vec<_>>(), "{align:?}: {svg}");
+        assert_similar(&render_artboard(&d), &render_artboard(&back), 12.0, 0.01);
+    }
+}
+
+/// An outside stroke paints the hole of an even-odd path. When the hole is too narrow for the clean
+/// outline to keep, the image is clipped to the line's outline and masked to the stroke's side.
+#[test]
+fn a_freeform_outside_stroke_keeps_its_mask_when_the_outline_drops_a_hole() {
+    let mut shape = shapes::rectangle(Rect::new(40.0, 40.0, 160.0, 120.0));
+    shape.subpaths.extend(shapes::rectangle(Rect::new(60.0, 80.0, 140.0, 80.004)).subpaths);
     let mut ap = Appearance::basic(Paint::solid(Color::WHITE), freeform(), 16.0);
     if let Some(AppearanceItem::Stroke(s)) = ap.items.get_mut(1) {
-        s.opacity = 0.8;
+        s.align = StrokeAlign::Outside;
     }
-    let d = doc_with(Node::path(NodeId(0), shape, ap));
-    let svg = export_full(&d, &ExportOptions::default(), None).svg;
+    let mut art = Node::path(NodeId(0), shape, ap);
+    let NodeKind::Path { rule, .. } = &mut art.kind else { panic!("expected a path") };
+    *rule = FillRule::EvenOdd;
+    let svg = export_full(&doc_with(art), &ExportOptions::default(), None).svg;
     assert_eq!(svg.matches("<image ").count(), 1, "{svg}");
-    assert!(svg.contains("opacity=\"0.8\"") && !svg.contains("linearGradient"), "{svg}");
-    let back = import(&svg).unwrap();
-    assert_similar(&render_artboard(&d), &render_artboard(&back), 12.0, 0.01);
+    assert_eq!(svg.matches("<mask").count(), 1, "the stroke is masked to its side: {svg}");
+}
+
+#[test]
+fn a_stretched_freeform_character_stroke_covers_the_whole_outline() {
+    use craft_svg::tree::draw::resvg;
+    let bounds = |paint| {
+        let style =
+            CharStyle { size: 40.0, fill: Paint::None, stroke: paint, stroke_width: 12.0, stroke_join: LineJoin::Round, ..Default::default() };
+        let mut text = TextObject::point(Point::new(15.0, 95.0), "H", style);
+        text.xf = Affine::scale_non_uniform(3.0, 0.5) * text.xf;
+        let d = doc_with(Node::new(NodeId(0), NodeKind::Text(Box::new(text))));
+        let svg = export_full(&d, &ExportOptions { outline_text: true, ..Default::default() }, None).svg;
+        let tree = resvg::usvg::Tree::from_str(&svg, &resvg::usvg::Options::default()).unwrap();
+        let mut pixmap = resvg::tiny_skia::Pixmap::new(200, 160).unwrap();
+        resvg::render(&tree, resvg::tiny_skia::Transform::identity(), &mut pixmap.as_mut());
+        let painted = |x| (0..pixmap.height()).any(|y| pixmap.pixel(x, y).is_some_and(|pixel| pixel.alpha() > 32));
+        ((0..pixmap.width()).find(|&x| painted(x)).unwrap(), (0..pixmap.width()).rfind(|&x| painted(x)).unwrap())
+    };
+    let solid = bounds(Paint::solid(Color::BLACK));
+    let gradient = bounds(freeform());
+    assert!(solid.0.abs_diff(gradient.0) <= 1 && solid.1.abs_diff(gradient.1) <= 1, "{solid:?} vs {gradient:?}");
 }
 
 #[test]
@@ -189,6 +265,39 @@ fn perceptual_gradients_are_images_and_classic_ones_stay_vector() {
     let plain = doc_with(Node::path(NodeId(0), shape, Appearance::basic(c.clone(), c, 4.0)));
     let svg = export_full(&plain, &ExportOptions::default(), None).svg;
     assert!(!svg.contains("<image ") && svg.matches("<linearGradient").count() == 2, "{svg}");
+}
+
+/// SVG gradients mix linearly: a fill and a stroke mixed around the hue wheel are written as
+/// images of the gradient, as the canvas mixes them. Red to blue passes through green one way
+/// around the wheel and through magenta the other way.
+#[test]
+fn hue_wheel_gradients_are_images_of_the_turn_around_the_wheel() {
+    use vectorcraft_color::GradientMethod;
+    let shape = shapes::rectangle(Rect::new(20.0, 20.0, 180.0, 140.0));
+    for (method, middle) in [(GradientMethod::HueCounterclockwise, [0, 255, 0]), (GradientMethod::HueClockwise, [255, 0, 255])] {
+        let stops = vec![
+            vectorcraft_color::GradientStop::new(0.0, Color::rgb(1.0, 0.0, 0.0)),
+            vectorcraft_color::GradientStop::new(1.0, Color::rgb(0.0, 0.0, 1.0)),
+        ];
+        let mut g = Gradient::new(GradientKind::Linear, stops);
+        g.method = method;
+        let p = Paint::Gradient(Box::new(GradientPaint::new(g)));
+        let mut d = doc_with(Node::path(NodeId(0), shape.clone(), Appearance::basic(p.clone(), p, 4.0)));
+        d.raster_effects_ppi = 144.0;
+        let o = export_full(&d, &ExportOptions::default(), None);
+        let svg = &o.svg;
+        assert_eq!(svg.matches("<image ").count(), 2, "{method:?}: the fill and the stroke: {svg}");
+        assert!(!svg.contains("<linearGradient"), "{method:?}: {svg}");
+        assert!(o.warnings.iter().any(|w| w.contains("drawn as pixels are written as images")), "{method:?}: {:?}", o.warnings);
+        let png = png_of(svg);
+        assert_eq!(png.dimensions(), (320, 240));
+        let [r, gr, b, a] = png.get_pixel(160, 120).0.map(i32::from);
+        assert_eq!(a, 255);
+        let off = [r, gr, b].iter().zip(middle).map(|(x, y)| (x - y).abs()).max().unwrap_or(0);
+        assert!(off <= 4, "{method:?}: the middle is {:?}, not {middle:?}", [r, gr, b]);
+        let back = import(svg).unwrap();
+        assert_similar(&render_artboard(&d), &render_artboard(&back), 12.0, 0.01);
+    }
 }
 
 /// A dithered Perceptual gradient: its fill is an image of the perceptual mix with dither's noise

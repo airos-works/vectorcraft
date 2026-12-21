@@ -16,7 +16,7 @@ fn rect(s: &mut Session, x: f64, y: f64) -> NodeId {
     NodeId(s.execute("shape.rectangle", &json!({"x": x, "y": y, "width": 40, "height": 20})).unwrap()["id"].as_u64().unwrap())
 }
 
-fn bounds(s: &Session, id: NodeId) -> vectorcraft_geom::Rect {
+fn bounds(s: &Session, id: NodeId) -> craft_geom::Rect {
     s.doc().unwrap().doc.bounds_of(&[id], false).unwrap()
 }
 
@@ -37,14 +37,14 @@ fn a_clicked_guide_is_the_key_and_align_lines_the_objects_up_on_it() {
     // Click an object, Shift-click the guide, then click the guide again.
     click(&mut s, 110.0, 110.0, false);
     click(&mut s, 500.0, 400.0, true);
-    assert_eq!((s.doc().unwrap().selection.objects.clone(), s.doc().unwrap().selection.guides.clone()), (vec![a], vec![0]));
+    assert_eq!((s.doc().unwrap().selection.objects.clone(), super::selected_guides(&s)), (vec![a], vec![0]));
     click(&mut s, 500.0, 400.0, false);
-    assert_eq!(s.doc().unwrap().selection.key_guide, Some(0), "the guide is the key");
+    assert_eq!(super::key_guide(&s), Some(0), "the guide is the key");
     assert_eq!(s.execute("document.inspect", &json!({})).unwrap()["keyGuide"], 0);
     // Shift-click a third object: the guide stays the key.
     click(&mut s, 310.0, 260.0, true);
     assert_eq!(s.doc().unwrap().selection.objects, vec![a, b]);
-    assert_eq!(s.doc().unwrap().selection.key_guide, Some(0));
+    assert_eq!(super::key_guide(&s), Some(0));
     let (ya, yb) = (bounds(&s, a).y0, bounds(&s, b).y0);
     s.execute("object.align", &json!({"horizontal": "center", "vertical": "center"})).unwrap();
     // Both centred on the guide's x; a vertical guide fixes no y, so they keep theirs.
@@ -52,12 +52,12 @@ fn a_clicked_guide_is_the_key_and_align_lines_the_objects_up_on_it() {
         let r = bounds(&s, id);
         assert!((r.center().x - 500.0).abs() < 1e-6 && (r.y0 - y).abs() < 1e-6, "{id:?}: {r:?}");
     }
-    assert_eq!(s.doc().unwrap().doc.guides[0].pos, 500.0, "the guide stays put");
+    assert_eq!(positions(&s)[0], 500.0, "the guide stays put");
     s.execute("object.align", &json!({"horizontal": "left"})).unwrap();
     assert!((bounds(&s, a).x0 - 500.0).abs() < 1e-6 && (bounds(&s, b).x0 - 500.0).abs() < 1e-6);
     // A click on the key guide again: no key.
     click(&mut s, 500.0, 400.0, false);
-    assert_eq!(s.doc().unwrap().selection.key_guide, None);
+    assert_eq!(super::key_guide(&s), None);
 }
 
 #[test]
@@ -75,6 +75,36 @@ fn one_object_aligns_to_a_horizontal_key_guide() {
     // `to` still wins.
     s.execute("object.align", &json!({"horizontal": "left", "to": "artboard"})).unwrap();
     assert!(bounds(&s, a).x0.abs() < 1e-6);
+}
+
+#[test]
+fn an_angled_key_guide_is_refused_by_align_and_distribute() {
+    let mut s = session();
+    let ids = [rect(&mut s, 100.0, 100.0), rect(&mut s, 200.0, 250.0), rect(&mut s, 500.0, 120.0)];
+    s.execute("guide.add", &json!({"vertical": false, "pos": 300})).unwrap();
+    s.execute("guide.select", &json!({"indexes": [0]})).unwrap();
+    s.execute("object.rotate", &json!({"angle": 30})).unwrap();
+    s.execute("select.set", &json!({"ids": ids.map(|id| id.0)})).unwrap();
+    s.execute("guide.select", &json!({"indexes": [0], "toggle": true})).unwrap();
+    s.execute("select.key", &json!({"guide": 0})).unwrap();
+    let before = ids.map(|id| bounds(&s, id));
+    for (cmd, p) in [
+        ("object.align", json!({"horizontal": "left"})),
+        ("object.distribute", json!({"horizontal": "left", "spacing": 10})),
+        ("object.distributeSpacing", json!({"spacing": 10})),
+    ] {
+        let err = s.execute(cmd, &p).unwrap_err().to_string();
+        assert!(err.contains("angled"), "{cmd}: {err}");
+    }
+    assert_eq!(ids.map(|id| bounds(&s, id)), before, "nothing moved");
+
+    s.execute("object.distribute", &json!({"horizontal": "left"})).unwrap();
+    assert_eq!(lefts(&s, &ids), [100.0, 300.0, 500.0]);
+    s.execute("object.distributeSpacing", &json!({"axis": "vertical", "to": "key"})).unwrap();
+    assert_eq!(ids.map(|id| bounds(&s, id).y0), [100.0, 250.0, 175.0]);
+
+    s.execute("object.align", &json!({"horizontal": "left", "to": "artboard"})).unwrap();
+    assert!(bounds(&s, ids[0]).x0.abs() < 1e-6);
 }
 
 #[test]
@@ -96,22 +126,22 @@ fn select_key_takes_only_a_selected_guide_with_objects() {
     s.execute("select.key", &json!({"guide": 1})).unwrap();
     // An object key replaces the guide key, and the other way round.
     s.execute("select.key", &json!({"id": b.0})).unwrap();
-    assert_eq!((s.doc().unwrap().selection.key, s.doc().unwrap().selection.key_guide), (Some(b), None));
+    assert_eq!((s.doc().unwrap().selection.key, super::key_guide(&s)), (Some(b), None));
     s.execute("select.key", &json!({"guide": 1})).unwrap();
-    assert_eq!((s.doc().unwrap().selection.key, s.doc().unwrap().selection.key_guide), (None, Some(1)));
+    assert_eq!((s.doc().unwrap().selection.key, super::key_guide(&s)), (None, Some(1)));
     // Deleting a guide before it keeps the key on the same guide.
     s.execute("guide.remove", &json!({"index": 0})).unwrap();
-    assert_eq!(s.doc().unwrap().selection.key_guide, Some(0));
-    assert_eq!(s.doc().unwrap().doc.guides[0].pos, 600.0);
+    assert_eq!(super::key_guide(&s), Some(0));
+    assert_eq!(positions(&s)[0], 600.0);
     // Taking the guide out of the selection, or every object, lets the key go.
     s.execute("guide.select", &json!({"indexes": [0], "toggle": true})).unwrap();
-    assert_eq!(s.doc().unwrap().selection.key_guide, None);
+    assert_eq!(super::key_guide(&s), None);
     s.execute("guide.select", &json!({"indexes": [0], "toggle": true})).unwrap();
     s.execute("select.key", &json!({"guide": 0})).unwrap();
     s.execute("select.toggle", &json!({"id": a.0})).unwrap();
-    assert_eq!(s.doc().unwrap().selection.key_guide, Some(0), "one object is enough");
+    assert_eq!(super::key_guide(&s), Some(0), "one object is enough");
     s.execute("select.toggle", &json!({"id": b.0})).unwrap();
-    assert_eq!(s.doc().unwrap().selection.key_guide, None, "no object to align");
+    assert_eq!(super::key_guide(&s), None, "no object to align");
 }
 
 #[test]
@@ -141,12 +171,12 @@ fn selected_guides_align_to_a_clicked_key_object() {
     click(&mut s, 110.0, 110.0, false);
     click(&mut s, 500.0, 300.0, true);
     click(&mut s, 300.0, 400.0, true);
-    assert_eq!(s.doc().unwrap().selection.guides, vec![0, 1]);
+    assert_eq!(super::selected_guides(&s), vec![0, 1]);
     click(&mut s, 110.0, 110.0, false);
     assert_eq!(s.doc().unwrap().selection.key, Some(a), "the object is the key");
     let before = bounds(&s, a);
     s.execute("object.align", &json!({"horizontal": "center", "vertical": "center"})).unwrap();
-    let guides = |s: &Session| s.doc().unwrap().doc.guides.iter().map(|g| g.pos).collect::<Vec<_>>();
+    let guides = positions;
     assert_eq!(guides(&s), [120.0, 110.0], "the vertical guide on the centre's x, the horizontal one on its y");
     assert_eq!(bounds(&s, a), before, "the key stays put");
     s.execute("object.align", &json!({"horizontal": "right"})).unwrap();
@@ -174,15 +204,15 @@ fn guides_align_to_a_key_object_among_others_and_parallel_ones_to_a_key_guide() 
     s.execute("select.key", &json!({"id": b.0})).unwrap();
     s.execute("object.align", &json!({"horizontal": "left"})).unwrap();
     assert_eq!(bounds(&s, a).x0, 300.0);
-    assert!(s.doc().unwrap().doc.guides.iter().all(|g| g.pos == 300.0));
+    assert_eq!(positions(&s), [300.0, 300.0], "both guides");
     // Aligning to the selection leaves guides alone.
     s.execute("object.align", &json!({"horizontal": "right", "to": "selection"})).unwrap();
-    assert!(s.doc().unwrap().doc.guides.iter().all(|g| g.pos == 300.0));
+    assert_eq!(positions(&s), [300.0, 300.0]);
     // A key guide stays put, and the other vertical guide lines up on it.
     s.execute("guide.move", &json!({"index": 1, "pos": 700})).unwrap();
     s.execute("select.key", &json!({"guide": 1})).unwrap();
     s.execute("object.align", &json!({"horizontal": "center"})).unwrap();
-    assert_eq!(s.doc().unwrap().doc.guides.iter().map(|g| g.pos).collect::<Vec<_>>(), [700.0, 700.0]);
+    assert_eq!(positions(&s), [700.0, 700.0]);
 }
 
 /// Objects 40 pt wide at `xs` (y 100) and a vertical guide at `pos` that is their key.
@@ -208,7 +238,7 @@ fn distribute_with_a_spacing_spaces_the_objects_from_a_key_guide() {
     for (h, want) in [("left", [330.0, 340.0, 360.0]), ("center", [310.0, 320.0, 340.0]), ("right", [290.0, 300.0, 320.0])] {
         s.execute("object.distribute", &json!({"horizontal": h, "spacing": 10})).unwrap();
         assert_eq!(lefts(&s, &ids), want, "{h}");
-        assert_eq!(s.doc().unwrap().doc.guides[0].pos, 350.0, "{h}: the guide stays put");
+        assert_eq!(positions(&s)[0], 350.0, "{h}: the guide stays put");
         s.execute("edit.undo", &json!({})).unwrap();
         assert_eq!(lefts(&s, &ids), [100.0, 300.0, 500.0], "{h}: one undo step");
     }
@@ -300,14 +330,14 @@ fn guides_alone(vertical: &[f64], horizontal: &[f64]) -> Session {
 /// Selects the objects `ids` and the ruler guides `guides`, and nothing else.
 fn select_with_guides(s: &mut Session, ids: &[NodeId], guides: &[usize]) {
     s.execute("select.set", &json!({"ids": ids.iter().map(|id| id.0).collect::<Vec<_>>()})).unwrap();
-    let now = s.doc().unwrap().selection.guides.clone();
-    let flip: Vec<usize> = (0..s.doc().unwrap().doc.guides.len()).filter(|i| now.contains(i) != guides.contains(i)).collect();
+    let now = super::selected_guides(s);
+    let flip: Vec<usize> = (0..positions(s).len()).filter(|i| now.contains(i) != guides.contains(i)).collect();
     s.execute("guide.select", &json!({"indexes": flip, "toggle": true})).unwrap();
     assert_eq!((s.doc().unwrap().selection.objects.len(), s.doc().unwrap().selection.guides.len()), (ids.len(), guides.len()));
 }
 
 fn positions(s: &Session) -> Vec<f64> {
-    s.doc().unwrap().doc.guides.iter().map(|g| g.pos).collect()
+    s.doc().unwrap().doc.ruler_guides().iter().map(|g| g.pos).collect()
 }
 
 #[test]
@@ -320,6 +350,54 @@ fn guides_selected_alone_align_to_artboard() {
     assert_eq!(&positions(&s)[..2], [800.0, 800.0]);
     s.execute("object.align", &json!({"vertical": "top", "to": "artboard", "artboard": 0})).unwrap();
     assert_eq!(positions(&s), [800.0, 800.0, 0.0, 0.0]);
+}
+
+#[test]
+fn vertical_and_horizontal_guides_selected_alone_align_on_their_own_axis() {
+    // The horizontal guides give no x and the vertical ones no y. Without a key, an omitted `to` is
+    // the selection.
+    for to in [Some("selection"), Some("auto"), None] {
+        for (axis, value, aligned) in [
+            ("horizontal", "left", [100.0, 100.0, 50.0, 300.0]),
+            ("horizontal", "center", [250.0, 250.0, 50.0, 300.0]),
+            ("horizontal", "right", [400.0, 400.0, 50.0, 300.0]),
+            ("vertical", "top", [100.0, 400.0, 50.0, 50.0]),
+            ("vertical", "center", [100.0, 400.0, 175.0, 175.0]),
+            ("vertical", "bottom", [100.0, 400.0, 300.0, 300.0]),
+        ] {
+            let mut s = guides_alone(&[100.0, 400.0], &[50.0, 300.0]);
+            let mut params = json!({});
+            params[axis] = json!(value);
+            if let Some(to) = to {
+                params["to"] = json!(to);
+            }
+            s.execute("object.align", &params).unwrap();
+            assert_eq!(positions(&s), aligned, "{params}");
+            s.execute("edit.undo", &json!({})).unwrap();
+            assert_eq!(positions(&s), [100.0, 400.0, 50.0, 300.0], "{params}: one undo step");
+        }
+    }
+    // Guides left of and above the origin: their right and bottom edges are theirs, not 0.
+    let mut s = guides_alone(&[-400.0, -100.0], &[-300.0, -50.0]);
+    s.execute("object.align", &json!({"horizontal": "right", "vertical": "bottom", "to": "selection"})).unwrap();
+    assert_eq!(positions(&s), [-100.0, -100.0, -50.0, -50.0]);
+}
+
+#[test]
+fn guides_selected_alone_go_to_the_artboard_under_their_center() {
+    // The vertical guides' center (900) and the horizontal one (50) are on the second artboard.
+    let mut s = guides_alone(&[880.0, 920.0], &[50.0]);
+    s.execute("artboard.new", &json!({"x": 820, "y": 0, "width": 200, "height": 100})).unwrap();
+    s.execute("guide.select", &json!({"indexes": [0, 1, 2]})).unwrap();
+    for (command, params, placed) in [
+        ("object.align", json!({"horizontal": "left", "to": "artboard"}), [820.0, 820.0, 50.0]),
+        ("object.distribute", json!({"horizontal": "center", "to": "artboard"}), [820.0, 1020.0, 50.0]),
+        ("object.distributeSpacing", json!({"axis": "horizontal", "to": "artboard"}), [820.0, 1020.0, 50.0]),
+    ] {
+        s.execute(command, &params).unwrap();
+        assert_eq!(positions(&s), placed, "{command}");
+        s.execute("edit.undo", &json!({})).unwrap();
+    }
 }
 
 #[test]

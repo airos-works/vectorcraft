@@ -1,9 +1,9 @@
 //! Menu long-tail commands (Object/Edit/Select/Type/View/File), driven through `Session::execute`.
 
+use craft_geom::{Rect, shapes};
 use serde_json::{Value, json};
 use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::{Appearance, ColorMode, LiveShape, Node, NodeKind, TextKind};
-use vectorcraft_geom::{Rect, shapes};
 
 use crate::tests_large_edits::{layer, run_soon, square, undo_gives_back};
 use crate::*;
@@ -257,10 +257,10 @@ fn tiles_under_squares() -> (Session, Vec<NodeId>, Vec<NodeId>) {
 }
 
 /// With 1,000 tiles selected under 50,000 squares, Lock › All Artwork Above locks every square in one
-/// undo step and Hide › All Artwork Above hides every square, each within 20 s, and the tiles stay
-/// selected.
+/// undo step and Hide › All Artwork Above hides every square, each in a few walks of the tree, and
+/// the tiles stay selected.
 #[test]
-fn lock_and_hide_all_artwork_above_1000_tiles_under_50000_objects_finish_within_20_s() {
+fn lock_and_hide_all_artwork_above_1000_tiles_under_50000_objects_take_few_tree_walks() {
     let (mut s, tiles, squares) = tiles_under_squares();
     sel(&mut s, &tiles);
     let before = s.doc().unwrap().doc.clone();
@@ -280,9 +280,10 @@ fn lock_and_hide_all_artwork_above_1000_tiles_under_50000_objects_finish_within_
 }
 
 /// With all 51,000 objects of [`tiles_under_squares`] selected, Lock › All Artwork Above and Hide ›
-/// All Artwork Above each find nothing to lock or hide within 20 s and record no undo step.
+/// All Artwork Above each find nothing to lock or hide in a few walks of the tree and record no undo
+/// step.
 #[test]
-fn lock_and_hide_all_artwork_above_with_51000_objects_selected_finish_within_20_s() {
+fn lock_and_hide_all_artwork_above_with_51000_objects_selected_take_few_tree_walks() {
     let (s, tiles, squares) = tiles_under_squares();
     let (steps, all) = (undo_len(&s), [tiles, squares].concat());
     assert!(selected(&s) == all, "everything is selected");
@@ -1103,7 +1104,7 @@ fn transform_each_absolute_takes_each_object_to_the_size_given() {
     }
 }
 
-/// Absolute measures each object's own box, rotated with it, as the Transform panel shows it: a
+/// Absolute measures each object's own box, rotated with it: a
 /// square turned 45° keeps its size when the size it shows is applied, and a width applied is the
 /// square's own width, not its bounding box's.
 #[test]
@@ -1152,6 +1153,28 @@ fn transform_each_random_is_deterministic_with_seed() {
     assert!(x.x0.abs() <= 50.0 && x.width() == 100.0);
 }
 
+/// Random with the same horizontal and vertical scale scales each object evenly, Relative and
+/// Absolute alike: one random share takes both sides toward the value, so squares stay square, each
+/// by its own share (#9320).
+#[test]
+fn transform_each_random_with_equal_scales_keeps_proportions() {
+    for p in [
+        json!({"scaleH": 40, "scaleV": 40, "random": true, "seed": 7}),
+        json!({"scaleH": 40, "scaleV": 40, "relative": false, "random": true, "seed": 7}),
+    ] {
+        let mut s = session();
+        let ids: Vec<NodeId> = (0..8).map(|i| rect(&mut s, f64::from(i) * 150.0, 0.0, 100.0, 100.0)).collect();
+        sel(&mut s, &ids);
+        s.execute("object.transformEach", &p).unwrap();
+        let sizes: Vec<(f64, f64)> = ids.iter().map(|id| bounds(&s, *id)).map(|b| (b.width(), b.height())).collect();
+        for (w, h) in &sizes {
+            assert!(close(*w, *h), "{p}: a square came out {w} × {h}");
+            assert!(*w < 100.0, "{p}: a square didn't shrink: {w}");
+        }
+        assert!(sizes.iter().any(|(w, _)| !close(*w, sizes[0].0)), "{p}: every square took the same share: {sizes:?}");
+    }
+}
+
 /// A `reference` or `seed` that is not a whole number (a fraction, a negative number or a string) is an error naming
 /// the key, and the object stays as it was; a `reference` of 0.0 is the top-left point.
 #[test]
@@ -1195,14 +1218,15 @@ fn transform_each_refuses_a_number_given_as_text() {
         refuses_non_number(&mut s, "object.transformEach", &p, key);
         assert_eq!((undo_len(&s), bounds(&s, a)), before, "{p}");
     }
-    s.execute("object.transformEach", &json!({"scaleH": 50, "scaleV": 50, "moveH": 10, "moveV": null})).unwrap();
+    refuses_non_number(&mut s, "object.transformEach", &json!({"moveH": 10, "moveV": null}), "moveV");
+    s.execute("object.transformEach", &json!({"scaleH": 50, "scaleV": 50, "moveH": 10})).unwrap();
     assert_eq!(bounds(&s, a), Rect::new(35.0, 25.0, 85.0, 75.0));
 }
 
 /// Transform Each refuses Reflect X, Reflect Y, Random, Copy, Relative, Scale Strokes & Effects,
 /// Scale Corners, Transform Objects or Transform Patterns given as text or as another value that is
-/// not true or false, and the object stays as it was and is not copied; true, false and null still
-/// work.
+/// not true or false, null included, and the object stays as it was and is not copied; true and
+/// false still work.
 #[test]
 fn transform_each_refuses_a_boolean_given_as_text() {
     let mut s = session();
@@ -1222,11 +1246,12 @@ fn transform_each_refuses_a_boolean_given_as_text() {
         ("corners", json!({"scaleH": 50, "corners": 1})),
         ("objects", json!({"moveH": 10, "objects": "false"})),
         ("patterns", json!({"moveH": 10, "patterns": [true]})),
+        ("copy", json!({"moveH": 10, "copy": null})),
     ] {
         refuses_non_boolean(&mut s, "object.transformEach", &p, key);
         assert_eq!((undo_len(&s), bounds(&s, a), count(&s)), before, "{p}");
     }
-    let p = json!({"moveH": 10, "reflectX": true, "random": false, "copy": null, "objects": null, "patterns": false});
+    let p = json!({"moveH": 10, "reflectX": true, "random": false, "patterns": false});
     s.execute("object.transformEach", &p).unwrap();
     assert_eq!((bounds(&s, a), count(&s)), (Rect::new(10.0, 0.0, 110.0, 100.0), before.2));
 }
@@ -1235,7 +1260,7 @@ fn transform_each_refuses_a_boolean_given_as_text() {
 /// `strokes` given as text, such as "false", fails: the saved document, the undo history and what
 /// Transform Again repeats stay as they were, and Transform Again still repeats the Transform Each
 /// before it. `strokes: false` scales the rectangle and keeps its stroke weight; `strokes: true`
-/// and a null (the preference) scale both.
+/// and `strokes` left out (the preference) scale both.
 #[test]
 fn transform_each_refuses_strokes_given_as_text_and_keeps_transform_again() {
     let mut s = session();
@@ -1255,8 +1280,11 @@ fn transform_each_refuses_strokes_given_as_text_and_keeps_transform_again() {
     let weight = |s: &Session| node(s, a).appearance.stroke_width();
     s.execute("object.transformAgain", &json!({})).unwrap();
     assert_eq!((bounds(&s, a), weight(&s)), (Rect::new(20.0, 0.0, 120.0, 100.0), 4.0), "the move before it repeats");
-    for (strokes, w) in [(json!(false), 4.0), (json!(true), 8.0), (Value::Null, 8.0)] {
-        let p = json!({"scaleH": 200, "scaleV": 200, "strokes": strokes});
+    for (strokes, w) in [(Some(json!(false)), 4.0), (Some(json!(true)), 8.0), (None, 8.0)] {
+        let mut p = json!({"scaleH": 200, "scaleV": 200});
+        if let Some(strokes) = strokes {
+            p["strokes"] = strokes;
+        }
         s.execute("object.transformEach", &p).unwrap();
         assert_eq!((bounds(&s, a), weight(&s)), (Rect::new(-30.0, -50.0, 170.0, 150.0), w), "{p}");
         s.execute("edit.undo", &json!({})).unwrap();
@@ -1460,6 +1488,42 @@ fn rasterize_replaces_selection_with_image() {
     assert_eq!(selected(&s), vec![img]);
 }
 
+/// Rasterize refuses art that would be longer than the renderer draws (32,768 pixels a side), and
+/// the art stays as it was; at a resolution that fits, the image covers all of it.
+#[test]
+fn rasterize_refuses_an_image_longer_than_the_renderer_draws() {
+    let mut s = session();
+    let a = rect(&mut s, 10.0, 20.0, 100.0, 5569.0);
+    sel(&mut s, &[a]);
+    let vb = s.doc().unwrap().doc.bounds_of(&[a], true).unwrap();
+    let before = (undo_len(&s), node(&s, a));
+    let e = s.execute("object.rasterize", &json!({"ppi": 600, "padding": 0})).unwrap_err().to_string();
+    assert!(e.contains("too large"), "{e}");
+    assert_eq!((undo_len(&s), node(&s, a)), before);
+    let img = id_of(&s.execute("object.rasterize", &json!({"ppi": 400, "padding": 0})).unwrap());
+    let n = node(&s, img);
+    let NodeKind::Image(im) = &n.kind else { panic!() };
+    assert!(im.height <= vectorcraft_render::MAX_RASTER_SIDE, "{} pixels", im.height);
+    let b = n.geometric_bounds().unwrap();
+    assert!(close(b.y0, vb.y0) && b.y1 >= vb.y1, "{b:?} covers {vb:?}");
+}
+
+/// Art that snaps to exactly 32,768 pixels a side is rasterized, wherever it is on the canvas.
+#[test]
+fn rasterize_takes_art_that_snaps_to_32768_pixels_a_side() {
+    let scale = 400.0 / 72.0;
+    for y in [100_000.0, 250_000.0, 333_333.3, 777_777.7] {
+        let mut s = session();
+        let probe = rect(&mut s, 10.0, y, 100.0, 5898.0);
+        let vb = s.doc().unwrap().doc.bounds_of(&[probe], true).unwrap();
+        let h = 5898.0 + (32_767.8 / scale - vb.height());
+        let a = rect(&mut s, 200.0, y, 100.0, h);
+        sel(&mut s, &[a]);
+        let r = s.execute("object.rasterize", &json!({"ppi": 400, "padding": 0})).unwrap_or_else(|e| panic!("at y = {y}: {e}"));
+        assert_eq!(r["height"].as_u64(), Some(u64::from(vectorcraft_render::MAX_RASTER_SIDE)), "at y = {y}: {r}");
+    }
+}
+
 /// Rasterize refuses a resolution given as text or as another value that is not a number, and the
 /// selected art stays as it was.
 #[test]
@@ -1484,6 +1548,7 @@ fn rasterize_says_when_an_image_could_not_be_decoded() {
     sel(&mut s, &[a, cut]);
     let r = s.execute("object.rasterize", &json!({"ppi": 72})).unwrap();
     assert!(warns_undecoded(&r), "{r}");
+    assert_eq!(r["warningDetails"], json!([r["warning"]]), "Rasterize returns each warning as a separate string");
     // The image still replaces the selection.
     assert!(matches!(node(&s, id_of(&r)).kind, NodeKind::Image(_)));
     assert!(s.doc().unwrap().doc.node(a).is_none() && s.doc().unwrap().doc.node(cut).is_none());
@@ -1513,6 +1578,324 @@ fn crop_image_to_rect() {
     assert!(s.execute("object.cropImage", &json!({})).is_err());
 }
 
+/// 100 × 80 px of a busy pattern, opened as an image and scaled to 2 pt a pixel; returns the session, the image and its pixels.
+fn busy_image_at_two_points_a_pixel() -> (Session, NodeId, image::RgbaImage) {
+    let mut px = image::RgbaImage::new(100, 80);
+    for (x, y, p) in px.enumerate_pixels_mut() {
+        *p = image::Rgba([(x * 37 % 256) as u8, (y * 91 % 256) as u8, ((x ^ y) * 13 % 256) as u8, 255]);
+    }
+    let mut png = Vec::new();
+    px.write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).unwrap();
+    let mut s = Session::new();
+    s.execute("document.open", &json!({"name": "art.png", "dataBase64": vectorcraft_format::base64_encode(&png)})).unwrap();
+    s.execute("select.all", &json!({})).unwrap();
+    let img = selected(&s)[0];
+    s.execute("object.scale", &json!({"sx": 200, "origin": [0, 0]})).unwrap();
+    (s, img, px)
+}
+
+#[test]
+fn crop_image_to_rect_copies_the_pixels_without_resampling() {
+    let (mut s, img, px) = busy_image_at_two_points_a_pixel();
+    // Pixels (10, 5) to (40, 25), as points: on the pixel grid, so the cut copies them as they are.
+    let r = s.execute("object.cropImage", &json!({"rect": [20, 10, 60, 40]})).unwrap();
+    assert_eq!((r["width"].as_u64().unwrap(), r["height"].as_u64().unwrap()), (30, 20), "{r}");
+    let b = bounds(&s, img);
+    assert!(close(b.x0, 20.0) && close(b.y0, 10.0) && close(b.width(), 60.0) && close(b.height(), 40.0), "{b:?}");
+    let NodeKind::Image(im) = &node(&s, img).kind else { panic!("an image") };
+    let out = image::load_from_memory(&s.doc().unwrap().doc.images[&im.key].bytes).unwrap().to_rgba8();
+    assert_eq!(out, image::imageops::crop_imm(&px, 10, 5, 30, 20).to_image());
+}
+
+#[test]
+fn crop_image_to_a_rect_between_pixels_keeps_the_rect() {
+    let (mut s, img, _) = busy_image_at_two_points_a_pixel();
+    // Pixels (10.5, 5.5) to (40.5, 25.5): off the pixel grid, so the cut is drawn and lands on the rect, not on whole pixels.
+    s.execute("object.cropImage", &json!({"rect": [21, 11, 60, 40]})).unwrap();
+    let b = bounds(&s, img);
+    assert!(close(b.x0, 21.0) && close(b.y0, 11.0) && close(b.width(), 60.0) && close(b.height(), 40.0), "{b:?}");
+}
+
+/// A crop that draws the image (off the pixel grid, or turned) cuts its own pixels: an opacity
+/// mask and a colorize color apply once to the cropped image, and taking them off shows the pixels
+/// as they were.
+#[test]
+fn a_drawn_crop_leaves_an_opacity_mask_and_a_colorize_color_out_of_the_pixels() {
+    let px = image::GrayImage::from_pixel(100, 80, image::Luma([128]));
+    let mut png = Vec::new();
+    px.write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).unwrap();
+    let shown = |s: &Session| {
+        let doc = &s.doc().unwrap().doc;
+        vectorcraft_render::Renderer::new().render_region(doc, Rect::new(0.0, 0.0, 100.0, 80.0), 1.0, false).pixel(50, 40)
+    };
+    let alike = |a: [u8; 4], b: [u8; 4]| a.iter().zip(b).all(|(x, y)| x.abs_diff(y) <= 2);
+    for turned in [false, true] {
+        for masked in [false, true] {
+            let case = format!("turned: {turned}, masked: {masked}");
+            let mut s = Session::new();
+            s.execute("document.open", &json!({"name": "gray.png", "dataBase64": vectorcraft_format::base64_encode(&png)})).unwrap();
+            s.execute("select.all", &json!({})).unwrap();
+            let img = selected(&s)[0];
+            if turned {
+                s.execute("object.rotate", &json!({"angle": 30})).unwrap();
+            }
+            let plain = shown(&s);
+            assert!(alike(plain, [128, 128, 128, 255]), "{case}: {plain:?}");
+            if masked {
+                let m = rect(&mut s, -100.0, -100.0, 300.0, 300.0);
+                s.execute("paint.setFill", &json!({"color": "#808080", "ids": [m.0]})).unwrap();
+                let r = s.execute("transparency.makeOpacityMask", &json!({"ids": [img.0, m.0]})).unwrap();
+                assert_eq!(r["id"], img.0, "{case}");
+            } else {
+                s.execute("paint.setFill", &json!({"color": "#ff0000", "ids": [img.0]})).unwrap();
+                assert!(node(&s, img).extras().colorize.is_some(), "{case}");
+            }
+            let before = shown(&s);
+            assert!((120..=136).contains(&before[3]), "{case}: half covered: {before:?}");
+            sel(&mut s, &[img]);
+            s.execute("object.cropImage", &json!({"rect": [20.5, 10.5, 60, 60]})).unwrap();
+            let after = shown(&s);
+            assert!(alike(after, before), "{case}: {before:?} before the crop, {after:?} after");
+            if masked {
+                s.execute("transparency.disableOpacityMask", &json!({"ids": [img.0]})).unwrap();
+            } else {
+                s.execute("paint.setFill", &json!({"none": true, "ids": [img.0]})).unwrap();
+            }
+            let own = shown(&s);
+            assert!(alike(own, plain), "{case}: {plain:?} in the image, {own:?} cut");
+        }
+    }
+}
+
+/// Crop Image's `ppi` resamples the cut pixels to that resolution; the image keeps the box's size.
+#[test]
+fn crop_image_resamples_the_cut_to_the_resolution_asked_for() {
+    let (mut s, img, px) = busy_image_at_two_points_a_pixel();
+    // The image is 36 ppi (2 pt a pixel); 18 ppi halves the cut's 30 × 20 pixels.
+    let r = s.execute("object.cropImage", &json!({"rect": [20, 10, 60, 40], "ppi": 18})).unwrap();
+    assert_eq!((r["width"].as_u64().unwrap(), r["height"].as_u64().unwrap()), (15, 10), "{r}");
+    let b = bounds(&s, img);
+    assert!(close(b.x0, 20.0) && close(b.y0, 10.0) && close(b.width(), 60.0) && close(b.height(), 40.0), "{b:?}");
+    let NodeKind::Image(im) = &node(&s, img).kind else { panic!("an image") };
+    let out = image::load_from_memory(&s.doc().unwrap().doc.images[&im.key].bytes).unwrap().to_rgba8();
+    let cut = image::imageops::crop_imm(&px, 10, 5, 30, 20).to_image();
+    // Resampled in 16 bits a channel: within a level of the 8-bit resampling.
+    let want = image::imageops::resize(&cut, 15, 10, image::imageops::FilterType::Lanczos3);
+    assert_eq!(out.dimensions(), want.dimensions());
+    assert!(out.as_raw().iter().zip(want.as_raw()).all(|(a, b)| a.abs_diff(*b) <= 1));
+}
+
+/// Resampling weights colors by their alpha: the color hidden in fully transparent pixels does not
+/// tint the partly transparent edge of what is opaque.
+#[test]
+fn crop_image_resampling_keeps_hidden_colors_out_of_the_edges() {
+    // Opaque white on the left half, fully transparent red on the right.
+    let px = image::RgbaImage::from_fn(40, 20, |x, _| if x < 20 { image::Rgba([255, 255, 255, 255]) } else { image::Rgba([255, 0, 0, 0]) });
+    let mut png = Vec::new();
+    px.write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).unwrap();
+    let mut s = Session::new();
+    s.execute("document.open", &json!({"name": "edge.png", "dataBase64": vectorcraft_format::base64_encode(&png)})).unwrap();
+    s.execute("select.all", &json!({})).unwrap();
+    let img = selected(&s)[0];
+    s.execute("object.scale", &json!({"sx": 200, "origin": [0, 0]})).unwrap();
+    // 36 ppi to 15 ppi over pixels 5 to 35 across: the edge pixels mix white and clear.
+    s.execute("object.cropImage", &json!({"rect": [10, 0, 60, 40], "ppi": 15})).unwrap();
+    let NodeKind::Image(im) = &node(&s, img).kind else { panic!("an image") };
+    let out = image::load_from_memory(&s.doc().unwrap().doc.images[&im.key].bytes).unwrap().to_rgba8();
+    assert!(out.pixels().any(|p| p[3] > 0 && p[3] < 255), "the edge is partly transparent");
+    for p in out.pixels().filter(|p| p[3] > 0) {
+        assert!(p[1] >= 250 && p[2] >= 250, "white, not tinted red: {p:?}");
+    }
+}
+
+/// Resampling keeps the color of pixels that are nearly transparent: a uniform color at the lowest
+/// alpha comes out as that color, not black.
+#[test]
+fn crop_image_resampling_keeps_the_color_of_nearly_transparent_pixels() {
+    let px = image::RgbaImage::from_pixel(100, 80, image::Rgba([100, 50, 25, 1]));
+    let mut png = Vec::new();
+    px.write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).unwrap();
+    let mut s = Session::new();
+    s.execute("document.open", &json!({"name": "faint.png", "dataBase64": vectorcraft_format::base64_encode(&png)})).unwrap();
+    s.execute("select.all", &json!({})).unwrap();
+    let img = selected(&s)[0];
+    s.execute("object.scale", &json!({"sx": 200, "origin": [0, 0]})).unwrap();
+    s.execute("object.cropImage", &json!({"rect": [20, 10, 60, 40], "ppi": 18})).unwrap();
+    let NodeKind::Image(im) = &node(&s, img).kind else { panic!("an image") };
+    let out = image::load_from_memory(&s.doc().unwrap().doc.images[&im.key].bytes).unwrap().to_rgba8();
+    for p in out.pixels() {
+        let near = |a: u8, b: u8| a.abs_diff(b) <= 1;
+        assert!(p[3] == 1 && near(p[0], 100) && near(p[1], 50) && near(p[2], 25), "{p:?}");
+    }
+}
+
+/// A box between pixels drawn at a resolution asked for holds what is inside the box only, at its
+/// place: the edge of the image's content lands where it was in the box.
+#[test]
+fn crop_image_between_pixels_keeps_the_content_at_its_place() {
+    // White pixels 0 to 49 across, black from 50: at 2 pt a pixel, the edge is at x = 100 pt.
+    let px = image::RgbaImage::from_fn(100, 80, |x, _| if x < 50 { image::Rgba([255, 255, 255, 255]) } else { image::Rgba([0, 0, 0, 255]) });
+    let mut png = Vec::new();
+    px.write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).unwrap();
+    let mut s = Session::new();
+    s.execute("document.open", &json!({"name": "edge.png", "dataBase64": vectorcraft_format::base64_encode(&png)})).unwrap();
+    s.execute("select.all", &json!({})).unwrap();
+    let img = selected(&s)[0];
+    s.execute("object.scale", &json!({"sx": 200, "origin": [0, 0]})).unwrap();
+    // 101 × 31 pt from (21, 11), off the pixel grid, at 35 ppi: 49 × 15 px. The edge is 79 pt into
+    // the 101 pt box, so each row holds 49 × 79 / 101 pixels' worth of white.
+    let r = s.execute("object.cropImage", &json!({"rect": [21, 11, 101, 31], "ppi": 35})).unwrap();
+    assert_eq!((r["width"].as_u64().unwrap(), r["height"].as_u64().unwrap()), (49, 15), "{r}");
+    let NodeKind::Image(im) = &node(&s, img).kind else { panic!("an image") };
+    let out = image::load_from_memory(&s.doc().unwrap().doc.images[&im.key].bytes).unwrap().to_rgba8();
+    let white: f64 = out.pixels().map(|p| f64::from(p[1]) / 255.0).sum::<f64>() / f64::from(out.height());
+    let want = 49.0 * 79.0 / 101.0;
+    assert!((white - want).abs() < 0.1, "{white} pixels of white a row, want {want}");
+    let b = bounds(&s, img);
+    assert!(close(b.x0, 21.0) && close(b.y0, 11.0) && close(b.width(), 101.0) && close(b.height(), 31.0), "{b:?}");
+}
+
+/// A box between pixels is drawn at the resolution asked for, and lands on the box.
+#[test]
+fn crop_image_between_pixels_draws_at_the_resolution_asked_for() {
+    let (mut s, img, _) = busy_image_at_two_points_a_pixel();
+    let r = s.execute("object.cropImage", &json!({"rect": [21, 11, 60, 40], "ppi": 18})).unwrap();
+    assert_eq!((r["width"].as_u64().unwrap(), r["height"].as_u64().unwrap()), (15, 10), "{r}");
+    let b = bounds(&s, img);
+    assert!(close(b.x0, 21.0) && close(b.y0, 11.0) && close(b.width(), 60.0) && close(b.height(), 40.0), "{b:?}");
+    // 100 × 30 pt at 20 ppi is 27.8 × 8.3 px: the 28 × 8 px drawn are fitted to the box.
+    let (mut s, img, _) = busy_image_at_two_points_a_pixel();
+    let r = s.execute("object.cropImage", &json!({"rect": [21, 11, 100, 30], "ppi": 20})).unwrap();
+    assert_eq!((r["width"].as_u64().unwrap(), r["height"].as_u64().unwrap()), (28, 8), "{r}");
+    let b = bounds(&s, img);
+    assert!(close(b.x0, 21.0) && close(b.y0, 11.0) && close(b.width(), 100.0) && close(b.height(), 30.0), "{b:?}");
+}
+
+/// A box over the whole image with a new resolution resamples it; with the image's own there is
+/// nothing to do.
+#[test]
+fn crop_image_over_the_whole_image_only_resamples_it() {
+    let (mut s, img, _) = busy_image_at_two_points_a_pixel();
+    let before = undo_len(&s);
+    let r = s.execute("object.cropImage", &json!({"rect": [0, 0, 200, 160], "ppi": 36}));
+    assert!(matches!(&r, Err(EngineError::BadParams { msg, .. }) if msg == "nothing to crop"), "{r:?}");
+    assert_eq!(undo_len(&s), before);
+    let r = s.execute("object.cropImage", &json!({"rect": [0, 0, 200, 160], "ppi": 9})).unwrap();
+    assert_eq!((r["width"].as_u64().unwrap(), r["height"].as_u64().unwrap()), (25, 20), "{r}");
+    assert_eq!(undo_len(&s), before + 1, "one undo step");
+    let b = bounds(&s, img);
+    assert!(close(b.x0, 0.0) && close(b.y0, 0.0) && close(b.width(), 200.0) && close(b.height(), 160.0), "{b:?}");
+}
+
+/// An image scaled more down than across is resampled on both sides at the resolution of its denser
+/// side, so its pixels come out square.
+#[test]
+fn crop_image_resamples_pixels_that_are_not_square() {
+    let (mut s, img, _) = busy_image_at_two_points_a_pixel();
+    // 2 pt a pixel across (36 ppi) and 1 pt a pixel down (72 ppi), 200 × 80 pt.
+    s.execute("object.scale", &json!({"sx": 100, "sy": 50, "origin": [0, 0]})).unwrap();
+    let r = s.execute("object.cropImage", &json!({"rect": [0, 0, 200, 80], "ppi": 72})).unwrap();
+    assert_eq!((r["width"].as_u64().unwrap(), r["height"].as_u64().unwrap()), (200, 80), "{r}");
+    let b = bounds(&s, img);
+    assert!(close(b.x0, 0.0) && close(b.y0, 0.0) && close(b.width(), 200.0) && close(b.height(), 80.0), "{b:?}");
+}
+
+/// Crop Image refuses a resolution that isn't a positive number, one above the image's own, and one
+/// with trim; the image stays as it was.
+#[test]
+fn crop_image_refuses_a_resolution_it_cannot_give() {
+    let (mut s, img, _) = busy_image_at_two_points_a_pixel();
+    let before = (undo_len(&s), node(&s, img));
+    let refused = |s: &mut Session, p: Value, want: &str| {
+        let r = s.execute("object.cropImage", &p);
+        assert!(matches!(&r, Err(EngineError::BadParams { msg, .. }) if msg == want), "{p}: {r:?}");
+    };
+    for v in [json!(0), json!(-72), json!("high"), json!(true)] {
+        refused(&mut s, json!({"rect": [20, 10, 60, 40], "ppi": v}), &format!("ppi must be a positive number, not {v}"));
+    }
+    for v in [0.5, 1e-310, 2401.0] {
+        refused(&mut s, json!({"rect": [20, 10, 60, 40], "ppi": v}), "ppi must be between 1 and 2400");
+    }
+    refused(&mut s, json!({"rect": [20, 10, 60, 40], "ppi": 72}), "ppi can't be more than 36 for this image");
+    refused(&mut s, json!({"trim": true, "ppi": 18}), "trim keeps the image's pixels as they are: leave out ppi");
+    assert_eq!((undo_len(&s), node(&s, img)), before);
+    // A null ppi keeps the image's own, as a missing one does.
+    let r = s.execute("object.cropImage", &json!({"rect": [20, 10, 60, 40], "ppi": null})).unwrap();
+    assert_eq!((r["width"].as_u64().unwrap(), r["height"].as_u64().unwrap()), (30, 20), "{r}");
+}
+
+/// A turned image keeps its own resolution as the limit (not the density across its bounding box),
+/// and its drawn cut is resampled to the box's size at the resolution asked for.
+#[test]
+fn crop_image_of_a_turned_image_resamples_its_drawing() {
+    let (mut s, img, _) = busy_image_at_two_points_a_pixel();
+    s.execute("object.rotate", &json!({"angle": 30})).unwrap();
+    let b = bounds(&s, img);
+    let r = s.execute("object.cropImage", &json!({"rect": [b.x0 + 40.0, b.y0 + 40.0, 72, 36], "ppi": 37}));
+    assert!(matches!(&r, Err(EngineError::BadParams { msg, .. }) if msg == "ppi can't be more than 36 for this image"), "{r:?}");
+    let r = s.execute("object.cropImage", &json!({"rect": [b.x0 + 40.0, b.y0 + 40.0, 72, 36], "ppi": 18})).unwrap();
+    assert_eq!((r["width"].as_u64().unwrap(), r["height"].as_u64().unwrap()), (18, 9), "{r}");
+    let c = bounds(&s, img);
+    assert!(close(c.x0, b.x0 + 40.0) && close(c.y0, b.y0 + 40.0) && close(c.width(), 72.0) && close(c.height(), 36.0), "{c:?}");
+}
+
+/// A turned image cropped at its own resolution, asked for, gets that resolution, not the lower
+/// density of the box around it.
+#[test]
+fn crop_image_of_a_turned_image_at_its_own_resolution_keeps_it() {
+    let (mut s, img, _) = busy_image_at_two_points_a_pixel();
+    s.execute("object.rotate", &json!({"angle": 45})).unwrap();
+    let b = bounds(&s, img);
+    let r = s.execute("object.cropImage", &json!({"rect": [b.x0 + 40.0, b.y0 + 40.0, 72, 36], "ppi": 36})).unwrap();
+    assert_eq!((r["width"].as_u64().unwrap(), r["height"].as_u64().unwrap()), (36, 18), "{r}");
+    // Over the whole box around it, its own resolution draws it square to the page.
+    let (mut s, img, _) = busy_image_at_two_points_a_pixel();
+    s.execute("object.rotate", &json!({"angle": 45})).unwrap();
+    let b = bounds(&s, img);
+    let r = s.execute("object.cropImage", &json!({"rect": [b.x0, b.y0, b.width(), b.height()], "ppi": 36})).unwrap();
+    assert_eq!(r["width"].as_u64().unwrap(), (b.width() / 2.0).round() as u64, "{r}");
+    let r = s.execute("object.cropImage", &json!({"rect": [b.x0, b.y0, b.width(), b.height()]}));
+    assert!(matches!(&r, Err(EngineError::BadParams { msg, .. }) if msg == "nothing to crop"), "{r:?}");
+}
+
+/// A linked image can be cropped to up to 300 ppi, even above its own; the crop embeds it.
+#[test]
+fn crop_image_takes_a_linked_image_up_to_300_ppi() {
+    let (mut s, img, _) = busy_image_at_two_points_a_pixel();
+    s.edit("Link", |d, _| {
+        let NodeKind::Image(im) = &mut d.node_mut(img).unwrap().kind else { panic!("not an image") };
+        im.link = Some(vectorcraft_doc::LinkInfo::new("art.png"));
+        Ok(())
+    })
+    .unwrap();
+    let r = s.execute("object.cropImage", &json!({"rect": [20, 10, 60, 40], "ppi": 301}));
+    assert!(matches!(&r, Err(EngineError::BadParams { msg, .. }) if msg == "ppi can't be more than 300 for this image"), "{r:?}");
+    // 72 ppi: a pixel a point.
+    let r = s.execute("object.cropImage", &json!({"rect": [20, 10, 60, 40], "ppi": 72})).unwrap();
+    assert_eq!((r["width"].as_u64().unwrap(), r["height"].as_u64().unwrap()), (60, 40), "{r}");
+    let NodeKind::Image(im) = &node(&s, img).kind else { panic!("an image") };
+    assert!(im.link.is_none());
+}
+
+/// `tool.setOption` refuses a Crop Image resolution, reference point or link it can't use, and
+/// changes nothing.
+#[test]
+fn crop_image_tool_options_refuse_values_they_cannot_use() {
+    let (mut s, _, _) = busy_image_at_two_points_a_pixel();
+    s.select_tool("cropImage", ViewInfo::default()).unwrap();
+    s.set_tool_option_cmd(&json!({"values": {"ppi": 18, "reference": 0, "linked": true}})).unwrap();
+    // 72 ppi is above the selected 36 ppi image's own.
+    for (key, value) in
+        [("ppi", json!("high")), ("ppi", json!(-1)), ("ppi", json!(0.5)), ("ppi", json!(72)), ("reference", json!(9)), ("linked", json!(1))]
+    {
+        assert!(s.set_tool_option_cmd(&json!({"key": key, "value": value})).is_err(), "{key}: {value}");
+    }
+    let o = s.tool_options();
+    assert_eq!((o["ppi"].clone(), o["reference"].clone(), o["linked"].clone()), (json!(18.0), json!(0), json!(true)), "{o}");
+    s.set_tool_option_cmd(&json!({"key": "ppi", "value": null})).unwrap();
+    assert!(s.tool_options().get("ppi").is_none());
+}
+
 /// Crop Image refuses a `rect` that is not an array, such as text, and the image stays as it was; a
 /// null `rect` crops to the artboard as a missing one does.
 #[test]
@@ -1533,7 +1916,7 @@ fn crop_image_refuses_a_rect_given_as_text() {
 }
 
 /// Crop Image refuses a `trim` given as text or as another value that is not true or false, and the
-/// image stays as it was; a null `trim` crops to `rect` as a missing one does.
+/// image stays as it was; so does a null `trim`. Left out, it crops to `rect`.
 #[test]
 fn crop_image_refuses_a_trim_given_as_text() {
     let mut s = session();
@@ -1541,11 +1924,16 @@ fn crop_image_refuses_a_trim_given_as_text() {
     sel(&mut s, &[a]);
     let img = id_of(&s.execute("object.rasterize", &json!({"ppi": 72})).unwrap());
     let before = (undo_len(&s), node(&s, img));
-    for p in [json!({"trim": "true"}), json!({"trim": "false", "rect": [10, 10, 50, 40]}), json!({"trim": 1})] {
+    for p in [
+        json!({"trim": "true"}),
+        json!({"trim": "false", "rect": [10, 10, 50, 40]}),
+        json!({"trim": 1}),
+        json!({"trim": null, "rect": [10, 10, 50, 40]}),
+    ] {
         refuses_non_boolean(&mut s, "object.cropImage", &p, "trim");
         assert_eq!((undo_len(&s), node(&s, img)), before, "{p}");
     }
-    s.execute("object.cropImage", &json!({"trim": null, "rect": [10, 10, 50, 40]})).unwrap();
+    s.execute("object.cropImage", &json!({"rect": [10, 10, 50, 40]})).unwrap();
     let b = bounds(&s, img);
     assert!(close(b.x0, 10.0) && close(b.y0, 10.0) && close(b.width(), 50.0) && close(b.height(), 40.0), "{b:?}");
 }
@@ -1610,6 +1998,7 @@ fn trim_marks_refuse_a_number_given_as_text() {
         ("bleed", json!({"style": "japanese", "bleed": "3"})),
         ("weight", json!({"weight": true})),
         ("offset", json!({"allArtboards": true, "offset": {"value": 10}})),
+        ("bleed", json!({"offset": 10, "length": 20, "bleed": null})),
     ];
     for ids in [vec![a], vec![]] {
         sel(&mut s, &ids);
@@ -1619,11 +2008,12 @@ fn trim_marks_refuse_a_number_given_as_text() {
             assert_eq!((undo_len(&s), s.doc().unwrap().doc.layers[0].children().unwrap().len()), before, "{p}");
         }
     }
-    s.execute("object.createTrimMarks", &json!({"offset": 10, "length": 20, "bleed": null})).unwrap();
+    s.execute("object.createTrimMarks", &json!({"offset": 10, "length": 20})).unwrap();
 }
 
 /// Create Trim Marks refuses an `allArtboards` that is not true or false and a `style` that is not
-/// text, around the selection and around the artboards, and makes no marks; null takes the default.
+/// text, around the selection and around the artboards, and makes no marks; a key left out takes the
+/// default.
 #[test]
 fn trim_marks_refuse_a_boolean_or_style_of_the_wrong_kind() {
     let mut s = session();
@@ -1635,6 +2025,7 @@ fn trim_marks_refuse_a_boolean_or_style_of_the_wrong_kind() {
         (json!({"style": 5}), style),
         (json!({"allArtboards": true, "style": true}), style),
         (json!({"style": ["roman"]}), style),
+        (json!({"allArtboards": null}), "`allArtboards` must be true or false"),
     ];
     for ids in [vec![a], vec![]] {
         sel(&mut s, &ids);
@@ -1645,7 +2036,7 @@ fn trim_marks_refuse_a_boolean_or_style_of_the_wrong_kind() {
             assert_eq!((undo_len(&s), s.doc().unwrap().doc.layers[0].children().unwrap().len()), before, "{p}");
         }
     }
-    s.execute("object.createTrimMarks", &json!({"allArtboards": null, "style": null})).unwrap();
+    s.execute("object.createTrimMarks", &json!({})).unwrap();
 }
 
 // ---------- Convert to Shape ----------
@@ -1762,6 +2153,21 @@ fn convert_to_artboards_and_rearrange() {
     assert_eq!(bounds(&s, b), Rect::new(50.0, 675.0, 60.0, 685.0));
 }
 
+/// Rearrange moves art partly on an artboard, its center on none, with the artboard that owns it,
+/// as Move Artboard takes it (#1295); art on no artboard stays.
+#[test]
+fn rearrange_moves_art_partly_on_an_artboard_with_it() {
+    let mut s = session();
+    s.execute("artboard.new", &json!({"x": 900, "y": 0, "width": 200, "height": 100})).unwrap();
+    // 50 pt on artboard 2, its center past the artboard's right edge.
+    let hanging = rect(&mut s, 1050.0, 20.0, 250.0, 20.0);
+    let away = rect(&mut s, 1500.0, 20.0, 50.0, 20.0);
+    s.execute("artboard.rearrange", &json!({"columns": 1, "spacing": 50, "moveArtwork": true})).unwrap();
+    assert_eq!(s.doc().unwrap().doc.artboards[1].rect, Rect::new(0.0, 650.0, 200.0, 750.0));
+    assert_eq!(bounds(&s, hanging), Rect::new(150.0, 670.0, 400.0, 690.0));
+    assert_eq!(bounds(&s, away), Rect::new(1500.0, 20.0, 1550.0, 40.0));
+}
+
 /// Convert to Artboards names an artboard one past the highest artboard id the document has, also
 /// after a delete of the last artboard or an undo of a new one.
 #[test]
@@ -1778,6 +2184,38 @@ fn convert_to_artboards_names_by_the_artboards_the_document_has() {
     };
     assert_eq!(name_after(&|s| _ = s.execute("artboard.delete", &json!({"index": 2})).unwrap()), "Artboard 3");
     assert_eq!(name_after(&|s| _ = s.execute("edit.undo", &json!({})).unwrap()), "Artboard 3");
+}
+
+/// Convert to Artboards on several objects gives each new artboard an id above the ids given out
+/// before and the deleted artboard's, and names it one past the highest id the artboards have,
+/// counting the artboards it has just added. With an artboard whose id is `u32::MAX` (a damaged
+/// file), each new artboard takes the smallest free id and the name stays at `u32::MAX`.
+#[test]
+fn convert_to_artboards_gives_each_object_the_next_id_and_name() {
+    let convert = |s: &mut Session| {
+        let ids: Vec<NodeId> = (0..3).map(|i| rect(s, 3000.0 + 300.0 * f64::from(i), 0.0, 200.0, 100.0)).collect();
+        sel(s, &ids);
+        assert_eq!(s.execute("artboard.convertToArtboards", &json!({})).unwrap()["artboards"], 3);
+        let d = &s.doc().unwrap().doc;
+        d.artboards.iter().map(|a| (a.id, a.name.clone())).collect::<Vec<_>>()
+    };
+    let named = |pairs: &[(u32, &str)]| pairs.iter().map(|&(id, n)| (id, n.to_string())).collect::<Vec<_>>();
+
+    // Artboards 1 and 2 are left after artboard 3 is deleted, so its id stays given out.
+    let mut s = session();
+    s.execute("artboard.new", &json!({})).unwrap();
+    s.execute("artboard.new", &json!({})).unwrap();
+    s.execute("artboard.delete", &json!({"index": 2})).unwrap();
+    let ids: Vec<u32> = s.doc().unwrap().doc.artboards.iter().map(|a| a.id).collect();
+    assert_eq!(ids, [1, 2]);
+    let got = convert(&mut s);
+    assert_eq!(got, named(&[(1, "Artboard 1"), (2, "Artboard 2"), (4, "Artboard 3"), (5, "Artboard 5"), (6, "Artboard 6")]));
+
+    let mut s = session();
+    std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc).artboards[0].id = u32::MAX;
+    let got = convert(&mut s);
+    let top = format!("Artboard {}", u32::MAX);
+    assert_eq!(got, named(&[(u32::MAX, "Artboard 1"), (1, &top), (2, &top), (3, &top)]));
 }
 
 /// Rearrange All Artboards refuses `columns` that are not a whole number (a fraction, a negative number or a string),
@@ -1833,11 +2271,12 @@ fn rearrange_refuses_a_boolean_given_as_text() {
         ("moveArtwork", json!({"moveArtwork": "false"})),
         ("moveArtwork", json!({"columns": 1, "moveArtwork": 0})),
         ("patterns", json!({"patterns": "true"})),
+        ("byColumn", json!({"byColumn": null})),
     ] {
         refuses_non_boolean(&mut s, "artboard.rearrange", &p, key);
         assert_eq!((boards(&s), undo_len(&s), bounds(&s, b)), before, "{p}");
     }
-    s.execute("artboard.rearrange", &json!({"columns": 1, "spacing": 50, "byColumn": null, "moveArtwork": false})).unwrap();
+    s.execute("artboard.rearrange", &json!({"columns": 1, "spacing": 50, "moveArtwork": false})).unwrap();
     assert_eq!((boards(&s)[1], bounds(&s, b)), (Rect::new(0.0, 650.0, 400.0, 950.0), before.2));
 }
 
@@ -1872,9 +2311,10 @@ fn fit_to_artwork_bounds_fits_each_artboard_to_its_own_art() {
     assert_eq!(boards(&s), [Rect::new(100.0, 100.0, 1050.0, 280.0), was[1], was[2]], "the first artboard by default");
 }
 
-/// Artboard Options and Fit to Selected Art fail with `no such artboard` on an `index` that names
-/// no artboard (past the last, negative, fractional, a string or null), and the artboards stay as
-/// they were. Artboard Options needs an `index`; Fit to Selected Art without one fits the first
+/// Artboard Options and Fit to Selected Art fail with `no such artboard` on a whole-number `index`
+/// past the last artboard, with "`index` must be a whole number" on one that is negative,
+/// fractional or a string, and with `missing index` on a null one, and the artboards stay as they
+/// were. Artboard Options needs an `index`; Fit to Selected Art without one fits the first
 /// artboard.
 #[test]
 fn artboard_options_and_fit_to_selected_art_refuse_an_index_that_names_no_artboard() {
@@ -1885,9 +2325,16 @@ fn artboard_options_and_fit_to_selected_art_refuse_an_index_that_names_no_artboa
     s.execute("paint.setStroke", &json!({"none": true})).unwrap();
     let boards = |s: &Session| s.doc().unwrap().doc.artboards.iter().map(|a| a.rect).collect::<Vec<_>>();
     let (was, n) = (boards(&s), undo_len(&s));
-    for index in [json!(99), json!(-1), json!(1.5), json!("1"), Value::Null] {
+    for (index, error) in [
+        (json!(99), None),
+        (json!(-1), Some("`index` must be a whole number")),
+        (json!(1.5), Some("`index` must be a whole number")),
+        (json!("1"), Some("`index` must be a whole number")),
+        (Value::Null, Some("`index` must be a whole number")),
+    ] {
         for (cmd, p) in [("artboard.setProps", json!({"index": index, "width": 300})), ("artboard.fitToSelection", json!({"index": index}))] {
-            assert_eq!(s.execute(cmd, &p).unwrap_err().to_string(), "no such artboard", "{cmd} {p}");
+            let want = error.map_or_else(|| "no such artboard".to_string(), |e| format!("invalid parameters for `{cmd}`: {e}"));
+            assert_eq!(s.execute(cmd, &p).unwrap_err().to_string(), want, "{cmd} {p}");
         }
     }
     let e = s.execute("artboard.setProps", &json!({"width": 300})).unwrap_err().to_string();
@@ -1989,6 +2436,36 @@ fn find_and_replace_options() {
     assert!(s.execute("edit.findReplace", &json!({"find": ""})).is_err());
 }
 
+/// Whole Word looks past a change of style: `cat` coloured red inside `catfish`, or at the end of
+/// `bobcat`, is part of a word, not a word of its own (#5901). A real word next to a run's end
+/// still matches, and without Whole Word the part is replaced as before.
+#[test]
+fn find_whole_word_is_not_fooled_by_a_style_change_inside_a_word() {
+    let styled = |s: &mut Session, t: &str, a: usize, b: usize| {
+        let id = text(s, t);
+        s.execute("text.setRangeStyle", &json!({"id": id.0, "start": a, "end": b, "fill": "#ff0000"})).unwrap();
+        let NodeKind::Text(tt) = &node(s, id).kind else { panic!() };
+        assert!(tt.runs.len() >= 2, "{t}: two runs");
+        id
+    };
+    let mut s = session();
+    let fish = styled(&mut s, "catfish", 0, 3);
+    let bob = styled(&mut s, "bobcat", 3, 6);
+    let r = s.execute("edit.findReplace", &json!({"find": "cat", "replace": "DOG", "wholeWord": true})).unwrap();
+    assert_eq!((r["count"].as_u64(), plain(&s, fish), plain(&s, bob)), (Some(0), "catfish".to_string(), "bobcat".to_string()));
+    // A word that ends where its run does, at a space or the text's end, is still a word.
+    let mut s = session();
+    let spaced = styled(&mut s, "cat fish", 0, 3);
+    let tail = styled(&mut s, "a cat", 2, 5);
+    let r = s.execute("edit.findReplace", &json!({"find": "cat", "replace": "DOG", "wholeWord": true})).unwrap();
+    assert_eq!((r["count"].as_u64(), plain(&s, spaced), plain(&s, tail)), (Some(2), "DOG fish".to_string(), "a DOG".to_string()));
+    // Without Whole Word, the part inside the word is found as before.
+    let mut s = session();
+    let fish = styled(&mut s, "catfish", 0, 3);
+    let r = s.execute("edit.findReplace", &json!({"find": "cat", "replace": "DOG"})).unwrap();
+    assert_eq!((r["count"].as_u64(), plain(&s, fish)), (Some(1), "DOGfish".to_string()));
+}
+
 /// Find and Replace with no ids leaves the type on a locked artboard as it is.
 #[test]
 fn find_and_replace_leaves_type_on_a_locked_artboard() {
@@ -2003,7 +2480,8 @@ fn find_and_replace_leaves_type_on_a_locked_artboard() {
 
 /// Find and Replace that replaces each match with the text it is (`CAT` found in `cat`, ignoring
 /// case, and replaced by `cat`) records no undo step: the step to redo stays and the document stays
-/// unmodified. It still replies with the count. A replacement that changes the text is one undo step.
+/// unmodified. It still replies with the count, and with no match replaced. A replacement that
+/// changes the text is one undo step.
 #[test]
 fn find_and_replace_that_changes_nothing_records_no_undo_step() {
     let mut s = session();
@@ -2011,10 +2489,36 @@ fn find_and_replace_that_changes_nothing_records_no_undo_step() {
     select_with_a_step_to_redo(&mut s, &[a]);
     let before = history(&s);
     assert_eq!((before.1, before.2), (1, false), "a step to redo, and nothing unsaved");
-    assert_eq!(s.execute("edit.findReplace", &json!({"find": "CAT", "replace": "cat"})).unwrap(), json!({"count": 2}));
+    assert_eq!(s.execute("edit.findReplace", &json!({"find": "CAT", "replace": "cat"})).unwrap(), json!({"count": 2, "replaced": 0}));
     assert_eq!((history(&s), plain(&s, a)), (before, "cat cat".to_string()));
-    assert_eq!(s.execute("edit.findReplace", &json!({"find": "cat", "replace": "dog"})).unwrap(), json!({"count": 2}));
+    assert_eq!(s.execute("edit.findReplace", &json!({"find": "cat", "replace": "dog"})).unwrap(), json!({"count": 2, "replaced": 2}));
     assert_eq!((history(&s), plain(&s, a)), ((before.0 + 1, 0, true), "dog dog".to_string()));
+}
+
+/// Find and Replace with no ids leaves the type inside a locked or hidden group as it is, however
+/// deep, as it does for type locked or hidden itself or by its layer (#5900). Find Next skips it
+/// too. Unlocked and shown again, the group's type is found and replaced.
+#[test]
+fn find_and_replace_leaves_type_in_a_locked_or_hidden_group() {
+    for prop in ["locked", "hidden"] {
+        let mut s = session();
+        let free = text(&mut s, "Audit cat");
+        let inner = text(&mut s, "Audit cat");
+        sel(&mut s, &[inner]);
+        let g = id_of(&s.execute("object.group", &json!({})).unwrap());
+        sel(&mut s, &[g]);
+        let outer = id_of(&s.execute("object.group", &json!({})).unwrap());
+        let props = |on: bool| if prop == "locked" { json!({"id": outer.0, "locked": on}) } else { json!({"id": outer.0, "visible": !on}) };
+        s.execute("object.setProps", &props(true)).unwrap();
+        assert!(node(&s, inner).visible && !node(&s, inner).locked, "{prop}: the type itself is shown and unlocked");
+        let r = s.execute("edit.findReplace", &json!({"find": "cat", "replace": "dog"})).unwrap();
+        assert_eq!((r["count"].as_u64(), plain(&s, free), plain(&s, inner)), (Some(1), "Audit dog".to_string(), "Audit cat".to_string()), "{prop}");
+        s.execute("select.none", &json!({})).unwrap();
+        assert!(s.execute("edit.findNext", &json!({"find": "cat"})).unwrap()["id"].is_null(), "{prop}: Find Next skips it");
+        s.execute("object.setProps", &props(false)).unwrap();
+        let r = s.execute("edit.findReplace", &json!({"find": "cat", "replace": "dog"})).unwrap();
+        assert_eq!((r["count"].as_u64(), plain(&s, inner)), (Some(1), "Audit dog".to_string()), "{prop}: once the group is {prop} no more");
+    }
 }
 
 #[test]
@@ -2024,10 +2528,251 @@ fn find_next_cycles_through_text_objects() {
     let _ = text(&mut s, "banana");
     let c = text(&mut s, "pineapple");
     s.execute("select.none", &json!({})).unwrap();
-    assert_eq!(id_of(&s.execute("edit.findNext", &json!({"find": "APPLE"})).unwrap()), a);
+    // From the top of the stacking order down, then round again.
+    assert_eq!(id_of(&s.execute("edit.findNext", &json!({"find": "APPLE"})).unwrap()), c);
+    assert_eq!(id_of(&s.execute("edit.findNext", &json!({"find": "apple"})).unwrap()), a);
     assert_eq!(id_of(&s.execute("edit.findNext", &json!({"find": "apple"})).unwrap()), c);
+    // A selection that starts with a shape goes on after its first type object.
+    let shape = rect(&mut s, 300.0, 300.0, 20.0, 20.0);
+    sel(&mut s, &[shape, c]);
     assert_eq!(id_of(&s.execute("edit.findNext", &json!({"find": "apple"})).unwrap()), a);
     assert!(s.execute("edit.findNext", &json!({"find": "zzz"})).unwrap()["id"].is_null());
+}
+
+/// The match `r` (an `edit.findNext` result) as (object, start, end, index, count).
+fn found(r: &Value) -> (u64, u64, u64, u64, u64) {
+    let n = |k: &str| r[k].as_u64().unwrap_or_else(|| panic!("no `{k}` in {r}"));
+    (n("id"), n("start"), n("end"), n("index"), n("count"))
+}
+
+/// Find Next steps through the matches one by one when each call is given the match before it:
+/// the objects from the top of the stacking order down, each object's matches in reading order,
+/// and round again after the last. Search Backwards visits them the other way. Each match is
+/// returned with its bytes and its object is selected; nothing is recorded for undo.
+#[test]
+fn find_next_steps_through_the_matches_in_both_directions() {
+    let mut s = session();
+    let bottom = text(&mut s, "cat éa cat");
+    let _ = text(&mut s, "dog");
+    let top = text(&mut s, "a cat");
+    s.execute("select.none", &json!({})).unwrap();
+    let before = history(&s);
+    let step = |s: &mut Session, from: &Value, backwards: bool| {
+        let from = if from.is_null() { Value::Null } else { json!({"id": from["id"], "start": from["start"], "end": from["end"]}) };
+        s.execute("edit.findNext", &json!({"find": "cat", "from": from, "backwards": backwards})).unwrap()
+    };
+    // "é" is two bytes, so the second match of the bottom object is at bytes 8..11.
+    let forward = [(top.0, 2, 5, 1, 3), (bottom.0, 0, 3, 2, 3), (bottom.0, 8, 11, 3, 3), (top.0, 2, 5, 1, 3)];
+    let mut at = Value::Null;
+    for want in forward {
+        at = step(&mut s, &at, false);
+        assert_eq!((found(&at), selected(&s), at["selected"].clone()), (want, vec![NodeId(want.0)], json!(true)));
+    }
+    let backward = [(bottom.0, 8, 11, 3, 3), (bottom.0, 0, 3, 2, 3), (top.0, 2, 5, 1, 3), (bottom.0, 8, 11, 3, 3)];
+    s.execute("select.none", &json!({})).unwrap();
+    let mut at = Value::Null;
+    for want in backward {
+        at = step(&mut s, &at, true);
+        assert_eq!((found(&at), selected(&s)), (want, vec![NodeId(want.0)]));
+    }
+    assert_eq!(history(&s), before, "finding is no undo step");
+    // A `from` in an object the search does not visit starts at the first match.
+    let r = s.execute("edit.findNext", &json!({"find": "cat", "from": {"id": 999_999, "start": 0, "end": 0}})).unwrap();
+    assert_eq!(found(&r), (top.0, 2, 5, 1, 3));
+    // So does a null `from`, with a type object selected.
+    sel(&mut s, &[top]);
+    let r = s.execute("edit.findNext", &json!({"find": "cat", "from": null})).unwrap();
+    assert_eq!(found(&r), (top.0, 2, 5, 1, 3));
+    // Nothing found: no match, and the selection stays.
+    let r = s.execute("edit.findNext", &json!({"find": "zebra"})).unwrap();
+    assert_eq!((r, selected(&s)), (json!({"id": null, "count": 0}), vec![top]));
+}
+
+/// Check Hidden Layers and Check Locked Layers: Find Next and Find and Replace leave the type of
+/// a hidden layer and of a locked layer alone unless the switch for it is on. A match on such a
+/// layer is returned without being selected. A hidden or locked object keeps its type out with
+/// the switches on.
+#[test]
+fn find_and_replace_reach_hidden_and_locked_layers_only_when_asked() {
+    for (prop, switch, other) in [("visible", "hiddenLayers", "lockedLayers"), ("locked", "lockedLayers", "hiddenLayers")] {
+        let mut s = session();
+        let open = text(&mut s, "cat one");
+        let layer = id_of(&s.execute("layer.new", &json!({})).unwrap());
+        let closed = text(&mut s, "cat two");
+        let object = text(&mut s, "cat three");
+        let off = |id: NodeId| if prop == "visible" { json!({"id": id.0, "visible": false}) } else { json!({"id": id.0, "locked": true}) };
+        s.execute("object.setProps", &off(object)).unwrap();
+        s.execute("layer.setProps", &off(layer)).unwrap();
+        sel(&mut s, &[open]);
+        // Without the switch, and with only the other one, the one reachable match is found.
+        for p in [json!({"find": "cat"}), json!({"find": "cat", other: true})] {
+            let r = s.execute("edit.findNext", &p).unwrap();
+            assert_eq!(found(&r), (open.0, 0, 3, 1, 1), "{prop} {p}");
+        }
+        // With it, the layer's type is searched (it is above, so it comes first) and not selected.
+        s.execute("select.none", &json!({})).unwrap();
+        let r = s.execute("edit.findNext", &json!({"find": "cat", switch: true})).unwrap();
+        assert_eq!((found(&r), r["selected"].clone(), selected(&s)), ((closed.0, 0, 3, 1, 2), json!(false), vec![]), "{prop}");
+        let r = s.execute("edit.findNext", &json!({"find": "cat", switch: true, "from": {"id": closed.0, "start": 0, "end": 3}})).unwrap();
+        assert_eq!((found(&r), r["selected"].clone(), selected(&s)), ((open.0, 0, 3, 2, 2), json!(true), vec![open]), "{prop}");
+        // Replace All: the same reach.
+        let n = undo_len(&s);
+        assert_eq!(
+            s.execute("edit.findReplace", &json!({"find": "cat", "replace": "dog", other: true})).unwrap(),
+            json!({"count": 1, "replaced": 1}),
+            "{prop}"
+        );
+        assert_eq!((plain(&s, open), plain(&s, closed), plain(&s, object)), ("dog one".into(), "cat two".into(), "cat three".into()), "{prop}");
+        assert_eq!(
+            s.execute("edit.findReplace", &json!({"find": "cat", "replace": "dog", switch: true})).unwrap(),
+            json!({"count": 1, "replaced": 1}),
+            "{prop}"
+        );
+        assert_eq!((plain(&s, closed), plain(&s, object), undo_len(&s)), ("dog two".into(), "cat three".into(), n + 2), "{prop}");
+    }
+}
+
+/// Replace changes one match, the bytes Find Next returned, as one undo step, and returns the
+/// replacement's bytes to go on from. Bytes that are no match are refused, and a match that
+/// already reads as the replacement is left with no undo step.
+#[test]
+fn replace_match_replaces_the_one_match_found() {
+    let mut s = session();
+    let t = text(&mut s, "cat cat Cat");
+    s.execute("select.none", &json!({})).unwrap();
+    let first = s.execute("edit.findNext", &json!({"find": "cat"})).unwrap();
+    assert_eq!(found(&first), (t.0, 0, 3, 1, 3));
+    let n = undo_len(&s);
+    let r = s.execute("edit.replaceMatch", &json!({"find": "cat", "replace": "horse", "id": t.0, "start": 0, "end": 3})).unwrap();
+    assert_eq!(r, json!({"id": t.0, "start": 0, "end": 5, "replaced": true}));
+    assert_eq!((plain(&s, t), undo_len(&s)), ("horse cat Cat".to_string(), n + 1));
+    // Replace & Find: on from the replacement, so text put in is not searched again.
+    let r = s.execute("edit.replaceMatch", &json!({"find": "cat", "replace": "a cat", "id": t.0, "start": 6, "end": 9})).unwrap();
+    let next = s.execute("edit.findNext", &json!({"find": "cat", "from": {"id": r["id"], "start": r["start"], "end": r["end"]}})).unwrap();
+    assert_eq!((plain(&s, t), found(&next)), ("horse a cat Cat".to_string(), (t.0, 12, 15, 2, 2)));
+    // Match Case decides what a match is.
+    let shape = rect(&mut s, 300.0, 300.0, 20.0, 20.0);
+    s.execute("select.none", &json!({})).unwrap();
+    let before = (history(&s), plain(&s, t));
+    for (p, want) in [
+        (json!({"find": "cat", "replace": "x", "matchCase": true, "id": t.0, "start": 12, "end": 15}), "at bytes 12..15 of object"),
+        (json!({"find": "cat", "replace": "x", "id": t.0, "start": 1, "end": 4}), "at bytes 1..4 of object"),
+        (json!({"find": "cat", "replace": "x", "id": t.0, "start": 4, "end": 1}), "at bytes 1..4 of object"),
+        (json!({"find": "cat", "replace": "x", "id": t.0, "start": 0}), "missing `end`"),
+        (json!({"find": "cat", "replace": "x", "start": 0, "end": 3}), "missing `id`"),
+        (json!({"find": "cat", "replace": "x", "id": t.0, "start": "0", "end": 3}), "`start` must be a whole number"),
+        (json!({"find": "", "replace": "x", "id": t.0, "start": 0, "end": 3}), "missing `find`"),
+        (json!({"find": "cat", "replace": 5, "id": t.0, "start": 8, "end": 11}), "`replace` must be a string"),
+        (json!({"find": "cat", "replace": "x", "id": shape.0, "start": 0, "end": 3}), "is not text"),
+    ] {
+        let r = s.execute("edit.replaceMatch", &p);
+        assert!(matches!(&r, Err(EngineError::BadParams { msg, .. }) if msg.contains(want)), "{p}: {r:?}");
+        assert_eq!((history(&s), plain(&s, t)), before, "{p}");
+    }
+    let r = s.execute("edit.replaceMatch", &json!({"find": "cat", "replace": "x", "id": 999_999, "start": 0, "end": 3}));
+    assert!(matches!(r, Err(EngineError::NoNode(NodeId(999_999)))), "{r:?}");
+    // A match that already reads as the replacement: nothing to undo.
+    let r = s.execute("edit.replaceMatch", &json!({"find": "CAT", "replace": "Cat", "id": t.0, "start": 12, "end": 15})).unwrap();
+    assert_eq!((r, history(&s)), (json!({"id": t.0, "start": 12, "end": 15, "replaced": false}), before.0));
+    // Find Next refuses a `from` that is not a match.
+    for (from, want) in [
+        (json!(5), "missing `id`"),
+        (json!({"id": t.0, "start": 2}), "missing `end`"),
+        (json!({"id": "x", "start": 0, "end": 1}), "`id` must be a whole number"),
+    ] {
+        let r = s.execute("edit.findNext", &json!({"find": "cat", "from": from}));
+        assert!(matches!(&r, Err(EngineError::BadParams { msg, .. }) if msg.contains(want)), "{from}: {r:?}");
+    }
+    for key in ["backwards", "hiddenLayers", "lockedLayers"] {
+        let r = s.execute("edit.findNext", &json!({"find": "cat", key: "yes"}));
+        assert!(matches!(&r, Err(EngineError::BadParams { msg, .. }) if *msg == format!("`{key}` must be true or false")), "{key}: {r:?}");
+    }
+    for key in ["hiddenLayers", "lockedLayers"] {
+        let r = s.execute("edit.findReplace", &json!({"find": "cat", key: 1}));
+        assert!(matches!(&r, Err(EngineError::BadParams { msg, .. }) if *msg == format!("`{key}` must be true or false")), "{key}: {r:?}");
+    }
+}
+
+/// Ruby over text after a replaced match moves with the text, for Replace and for Replace All, as
+/// it does when the text is typed.
+#[test]
+fn find_and_replace_moves_the_ruby_after_a_match() {
+    for all in [false, true] {
+        let mut s = session();
+        let t = text(&mut s, "ab 漢字");
+        sel(&mut s, &[t]);
+        s.execute("type.ruby", &json!({"text": "かんじ", "start": 3, "end": 9})).unwrap();
+        if all {
+            s.execute("edit.findReplace", &json!({"find": "ab", "replace": "abcd"})).unwrap();
+        } else {
+            s.execute("edit.replaceMatch", &json!({"find": "ab", "replace": "abcd", "id": t.0, "start": 0, "end": 2})).unwrap();
+        }
+        let NodeKind::Text(tt) = &node(&s, t).kind else { panic!() };
+        assert_eq!((tt.plain_text().as_str(), tt.ruby.first().map(|r| (r.start, r.end))), ("abcd 漢字", Some((5, 11))), "all: {all}");
+    }
+}
+
+/// The Type menu's commands and Find and Replace and Find Next refuse a param of the wrong type, or
+/// `ids` that name no object, with an error naming the param, and leave the text, the selection and
+/// the undo history as they were, even when Insert Character is also given a source it would use
+/// first. Only omitted params keep their defaults.
+#[test]
+fn type_menu_and_find_commands_refuse_a_param_of_the_wrong_type() {
+    let mut s = session();
+    let t = text(&mut s, "\"cat\" -- cat catalog...");
+    let pid = s.execute("path.create", &json!({"d": "M100 300 L500 300"})).unwrap()["id"].as_u64().unwrap();
+    let r = s.execute("text.createInPath", &json!({"path": pid, "mode": "onPath", "text": "cat", "size": 12, "at": [300, 310]})).unwrap();
+    let on_path = id_of(&r);
+    select_with_a_step_to_redo(&mut s, &[t, on_path]);
+    let before = (history(&s), plain(&s, t), plain(&s, on_path), selected(&s));
+    let string = |k: &str| format!("`{k}` must be a string");
+    let switch = |k: &str| format!("`{k}` must be true or false");
+    let scope = "`scope` must be one of selection, document".to_string();
+    let not_a_list = "ids must be an array of non-negative integer object ids".to_string();
+    let not_an_id = |entry: usize| format!("`ids` entry {entry} is \"x\", not a non-negative integer object id");
+    for (cmd, p, want) in [
+        ("edit.findReplace", json!({"find": "cat", "replace": 5}), string("replace")),
+        ("edit.findReplace", json!({"find": 5, "replace": "dog"}), string("find")),
+        ("edit.findReplace", json!({"find": "CAT", "replace": "dog", "matchCase": "true"}), switch("matchCase")),
+        ("edit.findReplace", json!({"find": "cat", "replace": "dog", "wholeWord": "yes"}), switch("wholeWord")),
+        ("edit.findReplace", json!({"find": "cat", "replace": "dog", "ids": t.0}), not_a_list),
+        ("edit.findReplace", json!({"find": "cat", "replace": "dog", "ids": [t.0, 999_999]}), "no such object id 999999".to_string()),
+        ("edit.findReplace", json!({"find": "cat", "replace": "dog", "ids": ["x"]}), not_an_id(0)),
+        ("edit.findReplace", json!({"find": "cat", "replace": "dog", "ids": [t.0, "x"]}), not_an_id(1)),
+        ("edit.findNext", json!({"find": ["cat"]}), string("find")),
+        ("edit.findNext", json!({"find": "cat", "matchCase": 1}), switch("matchCase")),
+        ("edit.findNext", json!({"find": "cat", "wholeWord": "false"}), switch("wholeWord")),
+        ("type.smartPunctuation", json!({"dashes": "false"}), switch("dashes")),
+        ("type.smartPunctuation", json!({"ellipsis": 0}), switch("ellipsis")),
+        ("type.smartPunctuation", json!({"quotes": "no"}), switch("quotes")),
+        ("type.smartPunctuation", json!({"fiLigatures": 1}), switch("fiLigatures")),
+        ("type.smartPunctuation", json!({"flLigatures": "true"}), switch("flLigatures")),
+        ("type.smartPunctuation", json!({"spaces": "on"}), switch("spaces")),
+        ("type.smartPunctuation", json!({"fractions": [true]}), switch("fractions")),
+        ("type.smartPunctuation", json!({"scope": 5}), scope.clone()),
+        ("type.smartPunctuation", json!({"scope": "page"}), scope),
+        ("type.changeCase", json!({"case": 5}), string("case")),
+        ("type.insert", json!({"char": 5}), string("char")),
+        ("type.insert", json!({"text": 5}), string("text")),
+        ("type.insert", json!({"unicode": 176}), string("unicode")),
+        ("type.insert", json!({"char": "bullet", "unicode": 176}), string("unicode")),
+        ("type.insert", json!({"code": null, "unicode": "00B0"}), "`code` must be a whole number".to_string()),
+        ("type.insert", json!({"text": "x", "code": "a"}), "`code` must be a whole number".to_string()),
+        ("type.insert", json!({"text": "x", "code": 1.5}), "`code` must be a whole number".to_string()),
+        ("type.pathOptions", json!({"flip": "true"}), switch("flip")),
+        ("type.pathOptions", json!({"effect": 1}), string("effect")),
+        ("type.pathOptions", json!({"alignToPath": true}), string("alignToPath")),
+        ("type.pathOptions", json!({"spacing": "4"}), "`spacing` must be a number, not \"4\"".to_string()),
+    ] {
+        let r = s.execute(cmd, &p);
+        assert!(matches!(&r, Err(EngineError::BadParams { msg, .. }) if *msg == want), "{cmd} {p}: {r:?}");
+        assert_eq!((history(&s), plain(&s, t), plain(&s, on_path), selected(&s)), before, "{cmd} {p}");
+    }
+    // Omitted sources, switches and ids take their defaults.
+    s.execute("type.insert", &json!({"unicode": "00B0", "ids": [on_path.0]})).unwrap();
+    assert_eq!(plain(&s, on_path), "cat°");
+    let r = s.execute("edit.findReplace", &json!({"find": "cat", "replace": "dog"})).unwrap();
+    assert_eq!((r["count"].as_u64(), plain(&s, t), plain(&s, on_path)), (Some(4), "\"dog\" -- dog dogalog...".to_string(), "dog°".to_string()));
 }
 
 // ---------- Select ----------
@@ -2556,6 +3301,73 @@ fn select_same_fill_keeps_live_paint_faces_to_their_group() {
     }
 }
 
+/// Select Similar Objects (`select.similar`) runs the Select > Same command of the attribute it is
+/// given and keeps that attribute for its next run without one; `all`, the attribute until one is
+/// given, matches the fill and stroke colours, the stroke weight, the opacity and the blending mode
+/// together. An unknown attribute is an error that keeps the selection and the kept attribute.
+#[test]
+fn select_similar_selects_by_the_kept_attribute() {
+    let mut s = session();
+    let [a, b, faded, heavy, multiplied, blue] = [0.0, 20.0, 40.0, 60.0, 80.0, 100.0].map(|x| rect(&mut s, x, 0.0, 10.0, 10.0));
+    for id in [a, b, faded, heavy, multiplied] {
+        fill(&mut s, id, "#ff0000");
+    }
+    fill(&mut s, blue, "#0000ff");
+    s.execute("transparency.set", &json!({"ids": [faded.0], "opacity": 50, "item": null})).unwrap();
+    s.execute("transparency.set", &json!({"ids": [multiplied.0], "blend": "multiply", "item": null})).unwrap();
+    sel(&mut s, &[heavy]);
+    s.execute("stroke.set", &json!({"weight": 3})).unwrap();
+    let similar = |s: &mut Session, p: Value| {
+        sel(s, &[a]);
+        let r = s.execute("select.similar", &p).unwrap();
+        let mut v = selected(s);
+        v.sort();
+        assert_eq!(r["count"], v.len(), "{p}");
+        (r["by"].as_str().unwrap().to_string(), v)
+    };
+    assert_eq!(s.select_similar, "all");
+    assert_eq!(similar(&mut s, json!({})), ("all".into(), vec![a, b]));
+    assert_eq!(similar(&mut s, json!({"by": "fillColor"})), ("fillColor".into(), vec![a, b, faded, heavy, multiplied]));
+    assert_eq!(similar(&mut s, json!({})), ("fillColor".into(), vec![a, b, faded, heavy, multiplied]));
+    // The journal, and an action recorded around it, keep the attribute used.
+    let last = s.journal.last().unwrap();
+    assert_eq!((last.0.as_str(), &last.1), ("select.similar", &json!({"by": "fillColor"})));
+    assert_eq!(similar(&mut s, json!({"by": "opacity"})), ("opacity".into(), vec![a, b, heavy, multiplied, blue]));
+    assert_eq!(similar(&mut s, json!({"by": "blendingMode"})), ("blendingMode".into(), vec![a, b, faded, heavy, blue]));
+    assert_eq!(similar(&mut s, json!({"by": "strokeWeight"})), ("strokeWeight".into(), vec![a, b, faded, multiplied, blue]));
+    assert_eq!(similar(&mut s, json!({"by": "all"})).1, vec![a, b]);
+    // Select > Reselect repeats `all`, whichever attribute is kept by then.
+    s.select_similar = "fillColor";
+    s.execute("select.reselect", &json!({})).unwrap();
+    assert_eq!(selected(&s), vec![a, b]);
+    // Every attribute names a command that runs. A path with no graphic style has none to match,
+    // which is an error that keeps the attribute as it was.
+    for (by, _) in crate::cmd::SIMILAR {
+        sel(&mut s, &[a]);
+        let was = s.select_similar;
+        let r = s.execute("select.similar", &json!({ "by": by }));
+        if by == "graphicStyle" {
+            assert!(r.is_err(), "{r:?}");
+            assert_eq!(s.select_similar, was);
+        } else {
+            r.unwrap_or_else(|e| panic!("{by}: {e:?}"));
+            assert_eq!(s.select_similar, by);
+        }
+    }
+    // An unknown or malformed attribute changes nothing.
+    s.select_similar = "opacity";
+    for bad in [json!("color"), json!(""), json!("FillColor"), json!(3), json!(true), json!(["all"])] {
+        sel(&mut s, &[a]);
+        let r = s.execute("select.similar", &json!({ "by": bad }));
+        assert!(matches!(r, Err(EngineError::BadParams { .. })), "{bad}: {r:?}");
+        assert_eq!((selected(&s), s.select_similar), (vec![a], "opacity"), "{bad}");
+    }
+    // With nothing selected it does not run, and keeps the attribute.
+    sel(&mut s, &[]);
+    assert!(s.execute("select.similar", &json!({"by": "fillColor"})).is_err());
+    assert_eq!(s.select_similar, "opacity");
+}
+
 /// Select by Color needs no object to start from: it matches fills and strokes as
 /// `document.inspect` reports them, `#rrggbb`.
 #[test]
@@ -2629,6 +3441,27 @@ fn direction_handles_leave_out_hidden_and_locked_paths() {
     sel(&mut s, &[g]);
     assert_eq!(s.execute("select.object.directionHandles", &json!({})).unwrap()["anchors"], 4);
     assert_eq!(selected(&s), vec![a]);
+}
+
+#[test]
+fn direction_handles_select_many_paths_in_groups_and_layers_in_paint_order() {
+    let mut s = session();
+    let mut paths: Vec<NodeId> = (0..60).map(|i| rect(&mut s, (i % 20) as f64 * 12.0, (i / 20) as f64 * 12.0, 10.0, 10.0)).collect();
+    sel(&mut s, &paths[10..40]);
+    s.execute("object.group", &json!({})).unwrap();
+    s.execute("layer.new", &json!({})).unwrap();
+    paths.extend((0..60).map(|i| rect(&mut s, (i % 20) as f64 * 12.0, 100.0 + (i / 20) as f64 * 12.0, 10.0, 10.0)));
+    s.execute("select.all", &json!({})).unwrap();
+    assert_eq!(s.execute("select.object.directionHandles", &json!({})).unwrap()["anchors"], 4 * paths.len());
+    let st = s.doc().unwrap();
+    let mut want = vectorcraft_doc::Selection::default();
+    for id in st.doc.paint_order(paths.iter().copied()) {
+        want.add(id);
+        want.anchors.insert(id, (0..4).map(|i| (0, i)).collect());
+    }
+    want.new_art = st.selection.new_art.clone();
+    assert_eq!(st.selection.objects.len(), paths.len());
+    assert_eq!(st.selection, want);
 }
 
 #[test]
@@ -2999,6 +3832,32 @@ fn select_all_on_artboard_refuses_an_artboard_past_u32() {
     assert!(selected(&s).is_empty());
 }
 
+/// All on Active Artboard refuses an `artboard` that is not a whole number, naming the parameter,
+/// and leaves the selection as it was; a whole number past the last artboard is `no such
+/// artboard`. Left out or null, it takes the first artboard.
+#[test]
+fn select_all_on_artboard_refuses_an_artboard_that_is_not_a_whole_number() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 100, "height": 100, "artboards": 2, "artboardLayout": {"layout": "row", "spacing": 0}})).unwrap();
+    let (first, second) = (rect(&mut s, 10.0, 10.0, 20.0, 20.0), rect(&mut s, 110.0, 10.0, 20.0, 20.0));
+    for bad in [json!("1"), json!(-1), json!(1.5), json!(true), json!([1]), json!({}), json!(null)] {
+        s.execute("select.none", &json!({})).unwrap();
+        let err = s.execute("select.allOnArtboard", &json!({"artboard": bad})).unwrap_err().to_string();
+        assert_eq!(err, "invalid parameters for `select.allOnArtboard`: `artboard` must be a whole number", "{bad}");
+        assert!(selected(&s).is_empty(), "{bad}");
+    }
+    s.execute("select.none", &json!({})).unwrap();
+    assert_eq!(s.execute("select.allOnArtboard", &json!({"artboard": 9})).unwrap_err().to_string(), "no such artboard");
+    assert!(selected(&s).is_empty());
+    for p in [json!({}), json!({"artboard": 0})] {
+        s.execute("select.none", &json!({})).unwrap();
+        s.execute("select.allOnArtboard", &p).unwrap();
+        assert_eq!(selected(&s), vec![first], "{p}");
+    }
+    s.execute("select.allOnArtboard", &json!({"artboard": 1})).unwrap();
+    assert_eq!(selected(&s), vec![second]);
+}
+
 #[test]
 fn save_and_recall_selection() {
     let mut s = session();
@@ -3277,6 +4136,100 @@ fn change_case_variants() {
     assert!(s.execute("type.changeCase", &json!({"case": "weird"})).is_err());
 }
 
+/// #8521: with a range (the characters the Type tool has selected) Change Case changes those
+/// characters only, and title and sentence case still read the words and sentences around them.
+#[test]
+fn change_case_changes_only_the_selected_characters() {
+    let mut s = session();
+    let t = text(&mut s, "hello wORLD. again here");
+    // "wORL": bytes 6 to 10.
+    let done = s.execute("type.changeCase", &json!({"case": "upper", "id": t.0, "start": 0, "end": 3})).unwrap();
+    assert_eq!(plain(&s, t), "HELlo wORLD. again here");
+    assert_eq!(done["end"], json!(3), "where the changed characters end");
+    s.execute("type.changeCase", &json!({"case": "lower", "id": t.0, "start": 6, "end": 10})).unwrap();
+    assert_eq!(plain(&s, t), "HELlo worlD. again here");
+    s.execute("type.changeCase", &json!({"case": "title", "id": t.0, "start": 7, "end": 18})).unwrap();
+    assert_eq!(plain(&s, t), "HELlo world. Again here", "a word's first letter outside the range stays");
+    s.execute("type.changeCase", &json!({"case": "sentence", "id": t.0, "start": 0, "end": 23})).unwrap();
+    assert_eq!(plain(&s, t), "Hello world. Again here");
+    // A range takes one text object.
+    let u = text(&mut s, "other");
+    sel(&mut s, &[t, u]);
+    assert!(s.execute("type.changeCase", &json!({"case": "upper", "start": 0, "end": 2})).is_err());
+    assert_eq!(plain(&s, u), "other");
+}
+
+/// A `start` or `end` inside a character is refused, and the text and its undo history stay as they
+/// are: `ſ` takes two bytes, and upper case would replace all of it with `S`.
+#[test]
+fn change_case_refuses_a_range_that_splits_a_character() {
+    let mut s = session();
+    let t = text(&mut s, "ſtop");
+    let undo = history(&s);
+    for (start, end) in [(0, 1), (1, 3), (1, 1)] {
+        let err = s.execute("type.changeCase", &json!({"case": "upper", "id": t.0, "start": start, "end": end})).unwrap_err().to_string();
+        assert!(err.contains("inside a character"), "{start}..{end}: {err}");
+        assert_eq!((plain(&s, t), history(&s)), ("ſtop".to_string(), undo), "{start}..{end}");
+    }
+    let done = s.execute("type.changeCase", &json!({"case": "upper", "id": t.0, "start": 0, "end": 2})).unwrap();
+    assert_eq!(plain(&s, t), "Stop");
+    assert_eq!(done["end"], json!(1), "where the changed characters end");
+}
+
+/// #8521: the frames of a threaded story, given in thread order, change case as one text: sentence
+/// case leaves the first word of a frame that starts mid-sentence in lower case.
+#[test]
+fn change_case_reads_the_frames_of_a_threaded_story_as_one_text() {
+    let mut s = session();
+    let story = "the quick brown fox jumps over the lazy dog and keeps running far beyond the first frame ".repeat(4);
+    let area = json!({"x": 10, "y": 10, "text": story, "size": 12, "area": {"width": 150, "height": 60}});
+    let a = id_of(&s.execute("text.create", &area).unwrap());
+    let b = rect(&mut s, 200.0, 10.0, 150.0, 200.0);
+    sel(&mut s, &[a, b]);
+    s.execute("text.thread.create", &json!({})).unwrap();
+    assert!(!plain(&s, b).trim().is_empty(), "the story runs on into the second frame");
+    s.execute("type.changeCase", &json!({"case": "sentence", "ids": [a.0, b.0]})).unwrap();
+    let mut expected = story.clone();
+    expected[..1].make_ascii_uppercase();
+    assert_eq!(plain(&s, a) + &plain(&s, b), expected);
+    s.execute("type.changeCase", &json!({"case": "title", "ids": [a.0, b.0]})).unwrap();
+    let words: Vec<String> = story.split(' ').map(|w| w.chars().take(1).flat_map(char::to_uppercase).chain(w.chars().skip(1)).collect()).collect();
+    assert_eq!(plain(&s, a) + &plain(&s, b), words.join(" "));
+    // Characters selected in the second frame read the frame before them: the sentence began there,
+    // so sentence case leaves the second frame's first word in lower case.
+    s.execute("type.changeCase", &json!({"case": "lower", "ids": [a.0, b.0]})).unwrap();
+    let second = plain(&s, b);
+    let first = second.len() - second.trim_start().len();
+    let word = first + second[first..].find(' ').unwrap_or(second.len() - first);
+    s.execute("type.changeCase", &json!({"case": "sentence", "id": b.0, "start": first, "end": word})).unwrap();
+    assert_eq!(plain(&s, b), second, "the sentence started in the first frame");
+}
+
+/// Change Case over every frame of a threaded story looks up which frame follows which once for the
+/// command, not once for each frame.
+#[test]
+fn change_case_goes_through_the_threads_once_for_many_frames() {
+    let mut s = session();
+    let story = "the quick brown fox jumps over the lazy dog and keeps running far beyond the first frame ".repeat(6);
+    let area = json!({"x": 10, "y": 10, "text": story, "size": 12, "area": {"width": 150, "height": 60}});
+    let a = id_of(&s.execute("text.create", &area).unwrap());
+    let mut frames = vec![a];
+    for k in 0..5 {
+        frames.push(rect(&mut s, 200.0 + 160.0 * f64::from(k), 10.0, 150.0, 60.0));
+    }
+    sel(&mut s, &frames);
+    s.execute("text.thread.create", &json!({})).unwrap();
+    assert!(!plain(&s, frames[3]).trim().is_empty(), "the story runs on into the fourth frame");
+    let ids: Vec<u64> = frames.iter().map(|f| f.0).collect();
+    let scans = crate::cmd::threads::thread_scans();
+    s.execute("type.changeCase", &json!({"case": "sentence", "ids": ids})).unwrap();
+    assert_eq!(crate::cmd::threads::thread_scans() - scans, 1, "the threads are gone through once");
+    let mut expected = story.clone();
+    expected[..1].make_ascii_uppercase();
+    let read: String = frames.iter().map(|f| plain(&s, *f)).collect();
+    assert_eq!(read, expected[..read.len()], "the frames read as one text");
+}
+
 /// Georgian has no word capitals: title and sentence case leave Mkhedruli lower case (and bring
 /// Mtavruli back to it) instead of capitalizing it; upper case still gives Mtavruli.
 #[test]
@@ -3334,10 +4287,153 @@ fn smart_punctuation_with_nothing_to_change_records_no_undo_step() {
     for id in [t, r] {
         select_with_a_step_to_redo(&mut s, &[id]);
         let before = history(&s);
-        assert_eq!(s.execute("type.smartPunctuation", &json!({})).unwrap(), json!({"changed": 0}), "{id:?}");
+        let r = s.execute("type.smartPunctuation", &json!({})).unwrap();
+        assert_eq!(r["changed"], 0, "{id:?}");
+        let none = json!({"fiLigatures": 0, "flLigatures": 0, "quotes": 0, "spaces": 0, "dashes": 0, "ellipses": 0, "fractions": 0});
+        assert_eq!(r["replaced"], none, "{id:?}: {r}");
         assert_eq!(history(&s), before, "{id:?}");
     }
     assert_eq!(plain(&s, t), "“Hi” it’s 1–2 and 3—4…");
+}
+
+/// Does the face text `font` draws with have a glyph for every character of `chars`?
+fn font_covers(font: &str, chars: &str) -> bool {
+    let face = vectorcraft_text::FontDb::global().face(font, "Regular");
+    face.is_some_and(|f| chars.chars().all(|c| f.covers(c)))
+}
+
+/// Every option on: the ligatures, Smart Spaces and Expert Fractions, each counted on its own, in
+/// one undo step. Fractions next to a digit, a slash or a decimal part are left as they are.
+#[test]
+fn smart_punctuation_ligatures_spaces_and_fractions_are_counted() {
+    let mut s = session();
+    assert!(font_covers("Source Sans 3", "\u{FB00}\u{FB01}\u{FB02}\u{FB03}\u{FB04}½¾"), "Source Sans 3 draws the ligatures and fractions");
+    let words = "An office's fluffy flow.  Then 1/2 and 3/4, not 1/25, 1/2/26 or 1/2.5.";
+    let t = id_of(&s.execute("text.create", &json!({"x": 50, "y": 50, "text": words, "font": "Source Sans 3"})).unwrap());
+    sel(&mut s, &[t]);
+    let undo = history(&s).0;
+    let all = json!({"fiLigatures": true, "flLigatures": true, "quotes": true, "spaces": true, "dashes": true, "ellipsis": true, "fractions": true});
+    let r = s.execute("type.smartPunctuation", &all).unwrap();
+    assert_eq!(plain(&s, t), "An o\u{FB03}ce’s \u{FB02}u\u{FB00}y \u{FB02}ow. Then ½ and ¾, not 1/25, 1/2/26 or 1/2.5.");
+    let replaced = json!({"fiLigatures": 2, "flLigatures": 2, "quotes": 1, "spaces": 1, "dashes": 0, "ellipses": 0, "fractions": 2});
+    assert_eq!(r, json!({"changed": 1, "replaced": replaced}));
+    assert_eq!(history(&s).0, undo + 1);
+}
+
+/// The ff, fl, ffl option alone leaves fi and ffi as letters (ffi keeps its ff ligature, counted
+/// with this option), and the other options are off unless asked for.
+#[test]
+fn smart_punctuation_fl_ligatures_alone() {
+    let mut s = session();
+    let t = id_of(&s.execute("text.create", &json!({"x": 50, "y": 50, "text": "office fit baffle.  1/2", "font": "Source Sans 3"})).unwrap());
+    sel(&mut s, &[t]);
+    let r = s.execute("type.smartPunctuation", &json!({"flLigatures": true})).unwrap();
+    assert_eq!(plain(&s, t), "o\u{FB00}ice fit ba\u{FB04}e.  1/2");
+    assert_eq!(r["replaced"], json!({"fiLigatures": 0, "flLigatures": 2, "quotes": 0, "spaces": 0, "dashes": 0, "ellipses": 0, "fractions": 0}));
+}
+
+/// A ligature or a fraction the run's font has no glyph for stays as its letters, while the run's
+/// other replacements still happen.
+#[test]
+fn smart_punctuation_skips_ligatures_and_fractions_the_font_lacks() {
+    let mut s = session();
+    let mono = "JetBrains Mono";
+    assert!(!font_covers(mono, "\u{FB01}") && !font_covers(mono, "⅐"), "{mono} has no fi ligature or one-seventh");
+    let t = id_of(&s.execute("text.create", &json!({"x": 50, "y": 50, "text": "fit 1/7 a--b", "font": mono})).unwrap());
+    sel(&mut s, &[t]);
+    let r = s.execute("type.smartPunctuation", &json!({"fiLigatures": true, "fractions": true})).unwrap();
+    assert_eq!(plain(&s, t), "fit 1/7 a–b");
+    let counts = (&r["replaced"]["fiLigatures"], &r["replaced"]["fractions"], &r["replaced"]["dashes"]);
+    assert_eq!(counts, (&json!(0), &json!(0), &json!(1)));
+}
+
+/// A fraction at the end of a run is checked against the start of the next run: 1/25 and 1/2.5
+/// split after their 1/2 stay as they are, and a 1/2 the next run's space ends is replaced.
+#[test]
+fn expert_fractions_look_past_the_end_of_a_run() {
+    let mut s = session();
+    let t = id_of(&s.execute("text.create", &json!({"x": 50, "y": 50, "text": "1/25 1/2.5 1/2 x", "font": "Source Sans 3"})).unwrap());
+    for (start, end) in [(0, 3), (5, 8), (11, 14)] {
+        s.execute("text.setRangeStyle", &json!({"id": t.0, "start": start, "end": end, "size": 30})).unwrap();
+    }
+    sel(&mut s, &[t]);
+    let r = s.execute("type.smartPunctuation", &json!({"fractions": true})).unwrap();
+    assert_eq!(plain(&s, t), "1/25 1/2.5 ½ x");
+    assert_eq!(r["replaced"]["fractions"], 1);
+}
+
+/// An inline graphic separates the text on either side of it: the space after it is not a second
+/// space after the period before it, and the digit before it does not stop a fraction after it.
+#[test]
+fn an_inline_graphic_separates_smart_spaces_and_fractions() {
+    let mut s = session();
+    let r = rect(&mut s, 600.0, 500.0, 10.0, 10.0);
+    sel(&mut s, &[r]);
+    s.execute("symbol.new", &json!({"name": "Mark"})).unwrap();
+    s.execute("edit.clear", &json!({})).unwrap();
+    let t = id_of(&s.execute("text.create", &json!({"x": 50, "y": 50, "text": "A.  B 71/2", "font": "Source Sans 3"})).unwrap());
+    s.execute("text.insertInline", &json!({"id": t.0, "at": 7, "symbol": "Mark"})).unwrap();
+    s.execute("text.insertInline", &json!({"id": t.0, "at": 3, "symbol": "Mark"})).unwrap();
+    let texts = |s: &Session| match node(s, t).kind {
+        NodeKind::Text(o) => o.runs.iter().map(|r| if r.inline.is_some() { "[g]".to_string() } else { r.text.clone() }).collect::<String>(),
+        _ => String::new(),
+    };
+    assert_eq!(texts(&s), "A. [g] B 7[g]1/2");
+    sel(&mut s, &[t]);
+    let r = s.execute("type.smartPunctuation", &json!({"spaces": true, "fractions": true})).unwrap();
+    assert_eq!(texts(&s), "A. [g] B 7[g]½");
+    assert_eq!((&r["replaced"]["spaces"], &r["replaced"]["fractions"]), (&json!(0), &json!(1)));
+}
+
+/// Smart Spaces keeps one space after each period, also when the spaces start in the next run,
+/// and leaves single spaces and spaces after other characters alone.
+#[test]
+fn smart_spaces_keeps_one_space_after_a_period() {
+    let mut s = session();
+    let t = text(&mut s, "A.   B. C.  D  E");
+    // "C." is in a run of its own, and the spaces after it start the next one.
+    s.execute("text.setRangeStyle", &json!({"id": t.0, "start": 8, "end": 10, "size": 30})).unwrap();
+    assert!(matches!(node(&s, t).kind, NodeKind::Text(ref o) if o.runs.len() > 1));
+    sel(&mut s, &[t]);
+    let r = s.execute("type.smartPunctuation", &json!({"spaces": true, "quotes": false, "dashes": false, "ellipsis": false})).unwrap();
+    assert_eq!(plain(&s, t), "A. B. C. D  E");
+    assert_eq!(r["replaced"]["spaces"], 2);
+}
+
+/// Ruby stays on the characters it was set on when Smart Punctuation makes the text before them
+/// longer (curly quotes) or shorter (Smart Spaces), and no replacement takes in characters on both
+/// sides of a ruby span's end: the fi with ruby on its i stays as letters, and a second space after
+/// a period with ruby of its own stays.
+#[test]
+fn smart_punctuation_keeps_ruby_on_its_characters() {
+    let mut s = session();
+    let spans = |s: &Session, t| match node(s, t).kind {
+        NodeKind::Text(o) => o.ruby.iter().map(|r| (r.start, r.end)).collect::<Vec<_>>(),
+        _ => vec![],
+    };
+    let t = id_of(&s.execute("text.create", &json!({"x": 50, "y": 50, "text": "'A'.  base fit X.  Y", "font": "Source Sans 3"})).unwrap());
+    sel(&mut s, &[t]);
+    for (start, end) in [(1, 2), (6, 10), (12, 13), (18, 19)] {
+        s.execute("type.ruby", &json!({"text": "r", "start": start, "end": end})).unwrap();
+    }
+    let r = s.execute("type.smartPunctuation", &json!({"spaces": true, "fiLigatures": true})).unwrap();
+    assert_eq!(plain(&s, t), "‘A’. base fit X.  Y");
+    assert_eq!((&r["replaced"]["spaces"], &r["replaced"]["fiLigatures"]), (&json!(1), &json!(0)));
+    let text = plain(&s, t);
+    let on: Vec<&str> = spans(&s, t).into_iter().map(|(a, b)| &text[a..b]).collect();
+    assert_eq!(on, ["A", "base", "i", " "]);
+}
+
+/// Expert Fractions leaves a fraction next to a digit of another script as it is.
+#[test]
+fn expert_fractions_skip_fractions_next_to_digits_of_any_script() {
+    let mut s = session();
+    let words = "\u{662}1/2 1/2\u{662} 1/2.\u{662} 1/2";
+    let t = id_of(&s.execute("text.create", &json!({"x": 50, "y": 50, "text": words, "font": "Source Sans 3"})).unwrap());
+    sel(&mut s, &[t]);
+    let r = s.execute("type.smartPunctuation", &json!({"fractions": true})).unwrap();
+    assert_eq!(plain(&s, t), "\u{662}1/2 1/2\u{662} 1/2.\u{662} ½");
+    assert_eq!(r["replaced"]["fractions"], 1);
 }
 
 #[test]
@@ -3355,19 +4451,44 @@ fn convert_point_area_roundtrip() {
     assert_eq!(tt.plain_text(), "Some words");
 }
 
-/// Convert To Area Type with no point type selected, and Convert To Point Type with no area type
-/// selected, record no undo step and reply with the objects. With point type and area type
-/// selected, Convert To Area Type converts the point type in one undo step, and Convert To Point
-/// Type then converts both in another.
 #[test]
-fn converting_type_to_the_kind_it_is_records_no_undo_step() {
+fn type_conversion_availability_requires_its_source_kind() {
+    let mut s = session();
+    let point = text(&mut s, "Point");
+    let area = id_of(&s.execute("text.create", &json!({"x": 0, "y": 100, "text": "Area", "area": {"width": 100, "height": 50}})).unwrap());
+    let rectangle = rect(&mut s, 200.0, 50.0, 20.0, 20.0);
+    let to_area = find_command("type.convertToAreaType").unwrap();
+    let to_point = find_command("type.convertToPointType").unwrap();
+    for (selection, can_convert_to_area, can_convert_to_point) in
+        [(&[point][..], true, false), (&[area][..], false, true), (&[rectangle][..], false, false), (&[area, point][..], true, true)]
+    {
+        sel(&mut s, selection);
+        for (spec, can_convert) in [(to_area, can_convert_to_area), (to_point, can_convert_to_point)] {
+            let info = spec.info(&s);
+            assert_eq!(info.enabled, can_convert, "{} on {selection:?}", info.id);
+            assert_eq!(info.disabled_reason.is_some(), !can_convert, "{} on {selection:?}", info.id);
+        }
+    }
+
+    sel(&mut s, &[rectangle, point]);
+    let group = id_of(&s.execute("object.group", &json!({})).unwrap());
+    sel(&mut s, &[group]);
+    assert!(to_area.info(&s).enabled);
+    assert!(!to_point.info(&s).enabled);
+}
+
+/// An inapplicable conversion is disabled and leaves undo history intact. With point type and
+/// area type selected, Convert To Area Type converts the point type in one undo step, and
+/// Convert To Point Type then converts both in another.
+#[test]
+fn inapplicable_type_conversions_record_no_undo_step() {
     let mut s = session();
     let p = text(&mut s, "Point");
     let a = id_of(&s.execute("text.create", &json!({"x": 0, "y": 100, "text": "Area", "area": {"width": 100, "height": 50}})).unwrap());
     for (c, id) in [("type.convertToAreaType", a), ("type.convertToPointType", p)] {
         select_with_a_step_to_redo(&mut s, &[id]);
         let before = history(&s);
-        assert_eq!(s.execute(c, &json!({})).unwrap(), json!({"ids": [id.0]}), "{c}");
+        assert!(matches!(s.execute(c, &json!({})), Err(EngineError::Disabled(..))), "{c}");
         assert_eq!(history(&s), before, "{c}");
     }
     for c in ["type.convertToAreaType", "type.convertToPointType"] {
@@ -3391,6 +4512,17 @@ fn area_to_point_turns_wraps_into_breaks() {
     assert_eq!(txt.replace('\n', " "), "one two three four five six");
 }
 
+/// Convert To Point Type keeps the lines that a paragraph return or a forced line break (U+2028)
+/// starts as they are: neither gets a paragraph return added after it.
+#[test]
+fn area_to_point_keeps_forced_line_breaks() {
+    let mut s = session();
+    let a = id_of(&s.execute("text.create", &json!({"x": 0, "y": 0, "text": "ab\u{2028}c\nd", "area": {"width": 300, "height": 200}})).unwrap());
+    sel(&mut s, &[a]);
+    s.execute("type.convertToPointType", &json!({})).unwrap();
+    assert_eq!(plain(&s, a), "ab\u{2028}c\nd");
+}
+
 #[test]
 fn placeholder_and_insert_characters() {
     let mut s = session();
@@ -3404,6 +4536,187 @@ fn placeholder_and_insert_characters() {
     s.execute("type.insert", &json!({"text": "z"})).unwrap();
     assert_eq!(plain(&s, t), "A—©z");
     assert!(s.execute("type.insert", &json!({"char": "nope"})).is_err());
+}
+
+/// Type › Insert Break Character › Forced Line Break (`type.insert {char: "forcedLineBreak"}`)
+/// starts a new line in the same paragraph (U+2028, as Shift+Enter types it), so the paragraph's
+/// space before does not come between the two lines; `paragraphReturn` starts a new paragraph.
+/// Each insert is one undo step.
+#[test]
+fn insert_forced_line_break_differs_from_paragraph_return() {
+    fn second_line_gap(s: &Session, id: NodeId) -> f64 {
+        let NodeKind::Text(t) = &node(s, id).kind else { panic!("not text") };
+        let lay = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t);
+        assert_eq!(lay.lines.len(), 2, "{:?}", t.plain_text());
+        lay.lines[1].baseline - lay.lines[0].baseline
+    }
+    let mut s = session();
+    let mut gaps = Vec::new();
+    for (c, want) in [("forcedLineBreak", "ab\u{2028}c"), ("paragraphReturn", "ab\nc")] {
+        let t = text(&mut s, "ab");
+        sel(&mut s, &[t]);
+        s.execute("text.setFormat", &json!({"ids": [t.0], "spaceBefore": 30})).unwrap();
+        let steps = undo_len(&s);
+        s.execute("type.insert", &json!({"char": c})).unwrap();
+        assert_eq!(undo_len(&s), steps + 1, "{c}");
+        s.execute("type.insert", &json!({"text": "c"})).unwrap();
+        assert_eq!(plain(&s, t), want, "{c}");
+        gaps.push(second_line_gap(&s, t));
+    }
+    assert!(gaps[1] - gaps[0] > 29.0, "space before only at the paragraph return: {gaps:?}");
+    // The same character by `unicode` and by `text`.
+    let t = text(&mut s, "");
+    sel(&mut s, &[t]);
+    s.execute("type.insert", &json!({"unicode": "2028"})).unwrap();
+    s.execute("type.insert", &json!({"text": "\u{2028}"})).unwrap();
+    assert_eq!(plain(&s, t), "\u{2028}\u{2028}");
+}
+
+/// While the Type tool edits text, the Insert Special, Whitespace and Break menu items
+/// (`type.insert` without `ids`) insert at its caret or replace its selection, as one undo step,
+/// and the caret goes after the insertion; `ids` still appends to those objects.
+#[test]
+fn insert_character_goes_to_the_type_tool_caret() {
+    use vectorcraft_tools::{Mods, PointerEvent, PointerKind, ToolKey};
+    let mut s = session();
+    let v = ViewInfo::default();
+    s.select_tool("type", v).unwrap();
+    for k in [PointerKind::Down, PointerKind::Up] {
+        s.pointer(&PointerEvent::new(k, 50.0, 300.0), v).unwrap();
+    }
+    let t = s.doc().unwrap().selection.objects[0];
+    s.tool_text("abcd", v).unwrap();
+    for _ in 0..2 {
+        s.tool_key(ToolKey::Left, Mods::default(), v).unwrap();
+    }
+    let steps = undo_len(&s);
+    s.execute("type.insert", &json!({"text": ""})).unwrap();
+    assert_eq!(undo_len(&s), steps, "an empty insert changes nothing");
+    s.execute("type.insert", &json!({"char": "forcedLineBreak"})).unwrap();
+    assert_eq!(plain(&s, t), "ab\u{2028}cd");
+    assert_eq!(s.tool_options()["caret"], json!(5));
+    s.tool_text("X", v).unwrap();
+    assert_eq!(plain(&s, t), "ab\u{2028}Xcd");
+    s.tool_key(ToolKey::Left, Mods { shift: true, ..Mods::default() }, v).unwrap();
+    s.execute("type.insert", &json!({"char": "paragraphReturn"})).unwrap();
+    assert_eq!(plain(&s, t), "ab\u{2028}\ncd");
+    s.execute("type.insert", &json!({"ids": [t.0], "text": "!"})).unwrap();
+    assert_eq!(plain(&s, t), "ab\u{2028}\ncd!");
+    s.tool_key(ToolKey::Escape, Mods::default(), v).unwrap();
+    s.execute("edit.undo", &json!({})).unwrap();
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(plain(&s, t), "ab\u{2028}Xcd", "the replacement is one undo step");
+}
+
+/// `type.insert {font?, style?}` sets the inserted text alone in that font: the rest of its
+/// formatting, a glyph choice aside, is that of the text it goes into. Text in that font already
+/// keeps its Variable Font settings, and a font that isn't available comes with a warning.
+#[test]
+fn inserted_characters_take_the_given_font() {
+    use vectorcraft_text::test_fonts::{VARIABLE_FAMILY, variable_font};
+    vectorcraft_text::FontDb::global().add_font(variable_font().expect("the test font builds"));
+    let own = vectorcraft_text::FALLBACK_FAMILY;
+    let runs = |s: &Session, id: NodeId| match &node(s, id).kind {
+        NodeKind::Text(t) => t.runs.iter().map(|r| (r.text.clone(), r.style.font_family.clone(), r.style.font_style.clone(), r.style.size)).collect(),
+        _ => Vec::new(),
+    };
+    let run = |text: &str, font: &str, style: &str| (text.to_string(), font.to_string(), style.to_string(), 30.0);
+    let mut s = session();
+    let (a, b) = (text(&mut s, "ab"), text(&mut s, "cd"));
+    s.execute("text.setStyle", &json!({"ids": [a.0, b.0], "font": own, "style": "Regular", "size": 30})).unwrap();
+    s.execute("text.setRangeStyle", &json!({"id": b.0, "start": 1, "end": 2, "font": VARIABLE_FAMILY, "fontAxes": {"wght": 650}})).unwrap();
+    let steps = undo_len(&s);
+    let r = s.execute("type.insert", &json!({"text": "l", "font": VARIABLE_FAMILY, "ids": [a.0, b.0]})).unwrap();
+    assert_eq!(r, json!({"ids": [a.0, b.0]}));
+    assert_eq!(undo_len(&s), steps + 1);
+    assert_eq!(runs(&s, a), [run("ab", own, "Regular"), run("l", VARIABLE_FAMILY, "Regular")]);
+    // The same font by its PostScript name is no other font.
+    s.execute("type.insert", &json!({"text": "n", "font": "VaritestSans-Regular", "ids": [b.0]})).unwrap();
+    assert_eq!(runs(&s, b), [run("c", own, "Regular"), run("dln", VARIABLE_FAMILY, "Regular")]);
+    let NodeKind::Text(t) = &node(&s, b).kind else { panic!("not text") };
+    assert_eq!(t.runs[1].style.font_axes.get("wght"), Some(&650.0), "its own font keeps the axes");
+
+    // A style alone, and empty text, which takes the font without an empty run left over.
+    s.execute("type.insert", &json!({"text": "n", "style": "Bold", "ids": [a.0]})).unwrap();
+    assert_eq!(runs(&s, a).last(), Some(&run("n", VARIABLE_FAMILY, "Bold")));
+    s.execute("text.setText", &json!({"ids": [a.0], "text": ""})).unwrap();
+    s.execute("type.insert", &json!({"text": "x", "font": own, "style": "Regular", "ids": [a.0]})).unwrap();
+    assert_eq!(runs(&s, a), [run("x", own, "Regular")]);
+
+    // A missing font, and then the text is in it already; and a value that is no font.
+    for _ in 0..2 {
+        let r = s.execute("type.insert", &json!({"text": "y", "font": "No Such Family 4711", "ids": [a.0]})).unwrap();
+        assert!(r["warning"].as_str().is_some_and(|w| w.contains("No Such Family 4711")), "{r}");
+    }
+    let before = (undo_len(&s), runs(&s, a));
+    for p in [json!({"text": "z", "font": 5, "ids": [a.0]}), json!({"text": "z", "style": true, "ids": [a.0]})] {
+        assert!(s.execute("type.insert", &p).is_err(), "{p}");
+    }
+    assert_eq!((undo_len(&s), runs(&s, a)), before, "a refused value changes nothing");
+
+    // At the Type tool's caret: deleting the selected text leaves the surrounding font alone.
+    // The next nonempty insertion can choose its own font.
+    sel(&mut s, &[b]);
+    s.select_tool("type", ViewInfo::default()).unwrap();
+    s.set_tool_option("textSelection", &json!({"editing": b.0, "anchor": 0, "caret": 4}));
+    s.execute("type.insert", &json!({"text": "", "font": VARIABLE_FAMILY})).unwrap();
+    assert_eq!(runs(&s, b), [run("", own, "Regular")]);
+    s.execute("type.insert", &json!({"text": "n", "font": VARIABLE_FAMILY})).unwrap();
+    assert_eq!(runs(&s, b), [run("n", VARIABLE_FAMILY, "Regular")]);
+}
+
+/// A character inserted while typing keeps the typing first, as a step of its own, and goes in at
+/// the caret after it, with Performance › Real-time Drawing and Editing off too.
+#[test]
+fn inserting_a_character_while_typing_keeps_the_typing() {
+    use vectorcraft_tools::{PointerEvent, PointerKind};
+    let mut s = session();
+    s.prefs.real_time_drawing = false;
+    s.prefs.placeholder_text = false;
+    let v = ViewInfo::default();
+    s.select_tool("type", v).unwrap();
+    for k in [PointerKind::Down, PointerKind::Up] {
+        s.pointer(&PointerEvent::new(k, 50.0, 300.0), v).unwrap();
+    }
+    let t = s.doc().unwrap().selection.objects[0];
+    s.tool_text("ab", v).unwrap();
+    s.execute("type.insert", &json!({"text": "c"})).unwrap();
+    assert_eq!(plain(&s, t), "abc");
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(plain(&s, t), "ab", "the insertion is a step of its own");
+}
+
+/// `type.insert` by code (#5108): `code` as a Windows Alt+0 code types (Windows-1252 for
+/// 128–159, the code point otherwise), `unicode` as a hex code point.
+#[test]
+fn insert_a_character_by_its_code() {
+    let mut s = session();
+    let t = text(&mut s, "");
+    sel(&mut s, &[t]);
+    for p in [
+        json!({"code": 176}),
+        json!({"code": 177}),
+        json!({"code": 151}),
+        json!({"code": 215}),
+        json!({"code": 8364}),
+        json!({"unicode": "00B0"}),
+        json!({"unicode": "U+2014"}),
+    ] {
+        s.execute("type.insert", &p).unwrap();
+    }
+    assert_eq!(plain(&s, t), "°±—×€°—");
+    for p in [
+        json!({"code": 129}),
+        json!({"code": 7}),
+        json!({"code": -1}),
+        json!({"code": 1_114_112}),
+        json!({"unicode": "D800"}),
+        json!({"unicode": "zz"}),
+        json!({}),
+    ] {
+        assert!(s.execute("type.insert", &p).is_err(), "{p}");
+    }
+    assert_eq!(plain(&s, t), "°±—×€°—");
 }
 
 #[test]
@@ -3464,7 +4777,7 @@ fn make_release_clear_guides() {
     s.execute("guide.add", &json!({"vertical": true, "pos": 100})).unwrap();
     let n = undo_len(&s);
     assert_eq!(s.execute("view.guides.clear", &json!({})).unwrap()["count"], 2);
-    assert!(s.doc().unwrap().doc.guides.is_empty());
+    assert!(s.doc().unwrap().doc.ruler_guides().is_empty());
     assert!(s.doc().unwrap().doc.node(a).is_none());
     assert_eq!(undo_len(&s), n + 1);
 }
@@ -3524,19 +4837,418 @@ fn release_guides_turns_ruler_guides_into_paths() {
     assert_eq!(guides(&s).len(), 1);
 }
 
+/// Release Guides leaves an angled artboard guide that touches only a corner of its artboard as a ruler guide: it has
+/// no line of any length to make a path of, also where rounding leaves the ends of its line a hair apart (an artboard
+/// off the origin). Released with a guide that does have one, only that one becomes a path.
+#[test]
+fn release_guides_keeps_a_guide_that_touches_only_a_corner() {
+    let no_line = "Release Guides: the selected guides have no line on their artboards to release";
+    for (x0, angle) in [(0.0, 45.0), (1.0, 15.0)] {
+        let mut s = session();
+        assert!(matches!(s.execute("view.guides.release", &json!({})), Err(EngineError::Other(m)) if m == "Release Guides: no guides"));
+        s.edit("Move", |d, _| {
+            d.artboards[0].rect = Rect::new(x0, 0.0, x0 + 800.0, 600.0);
+            Ok(())
+        })
+        .unwrap();
+        let board = s.doc().unwrap().doc.artboards[0].clone();
+        let corner = vectorcraft_doc::Guide { angle, artboard: Some(board.id), ..vectorcraft_doc::Guide::new(false, 0.0) };
+        let corner = vectorcraft_doc::Guide { pos: corner.normal().dot(craft_geom::Vec2::new(board.rect.x0, board.rect.y0)), ..corner };
+        s.edit("Add", |d, _| Ok(d.add_ruler_guide(&corner))).unwrap();
+        s.execute("guide.select", &json!({"indexes": [0]})).unwrap();
+        let n = undo_len(&s);
+        for p in [json!({}), json!({"index": 0})] {
+            let err = s.execute("view.guides.release", &p).unwrap_err();
+            assert!(matches!(&err, EngineError::Other(m) if m == no_line), "{angle}°, {p}: {err}");
+        }
+        assert_eq!((guides(&s).len(), undo_len(&s), selected_guides(&s)), (1, n, vec![0]), "{angle}°");
+        s.execute("guide.add", &json!({"vertical": false, "pos": 50, "artboard": 0})).unwrap();
+        s.execute("guide.select", &json!({"indexes": [0, 1]})).unwrap();
+        assert_eq!(s.execute("view.guides.release", &json!({})).unwrap(), json!({"count": 1, "skipped": 1}), "{angle}°");
+        let [line] = selected(&s)[..] else { panic!("{angle}°: one path selected") };
+        assert_eq!(line_ends(&s, line), (vec![(board.rect.x0, 50.0), (board.rect.x1, 50.0)], false), "{angle}°");
+        let d = &s.doc().unwrap().doc;
+        let [kept] = &d.ruler_guides()[..] else { panic!("{angle}°: one ruler guide: {:?}", d.ruler_guides()) };
+        assert_eq!((kept.slant(), kept.artboard), (Some(angle), Some(board.id)), "the corner guide stays");
+    }
+}
+
+/// The direction of a two-anchor line, in degrees from the page's x axis (y down), from 0 to 180.
+fn line_angle(ends: &[(f64, f64)]) -> f64 {
+    let [(x0, y0), (x1, y1)] = ends[..] else { panic!("not a line of two anchors") };
+    (y1 - y0).atan2(x1 - x0).to_degrees().rem_euclid(180.0)
+}
+
+/// A selected ruler guide rotates with `object.rotate` on its own, in one undo step, about the
+/// middle of the line Release Guides makes of it. At 30° it stays a selected ruler guide at that
+/// angle through the same middle, running edge to edge; Transform Again turns it on, a third turn
+/// makes it horizontal, and undo gives the first guide back. `guide.list` reports the angle.
+#[test]
+fn rotating_a_ruler_guide_keeps_an_angled_ruler_guide() {
+    let mut s = session();
+    s.execute("guide.add", &json!({"vertical": true, "pos": 100})).unwrap();
+    let line = s.doc().unwrap().doc.guide_line(&s.doc().unwrap().doc.ruler_guides()[0]).unwrap();
+    let mid = line.0.midpoint(line.1);
+    s.execute("guide.select", &json!({"indexes": [0]})).unwrap();
+    let n = undo_len(&s);
+    s.execute("object.rotate", &json!({"angle": 30})).unwrap();
+    assert_eq!(undo_len(&s), n + 1);
+    assert!(selected(&s).is_empty(), "no guide path is made");
+    assert_eq!(selected_guides(&s), vec![0], "the guide stays selected");
+    let one = |s: &Session| {
+        let d = &s.doc().unwrap().doc;
+        let [g] = &d.ruler_guides()[..] else { panic!("one ruler guide: {:?}", d.ruler_guides()) };
+        assert_eq!(d.guide_span(g), None, "a canvas guide runs edge to edge");
+        g.clone()
+    };
+    let g = one(&s);
+    // Counter-clockwise on the page: the vertical line now runs at 120°, which is -60°.
+    assert!(!g.vertical && g.slant().is_some_and(|a| close(a, -60.0)), "{g:?}");
+    assert!(g.offset(mid).abs() < 1e-6, "it turns about its middle: {g:?}");
+    let listed = s.execute("guide.list", &json!({})).unwrap();
+    assert!(close(listed[0]["angle"].as_f64().unwrap(), -60.0), "{listed}");
+    s.execute("object.transformAgain", &json!({})).unwrap();
+    assert!(one(&s).slant().is_some_and(|a| close(a, -30.0)), "{:?}", one(&s));
+    s.execute("object.rotate", &json!({"angle": 30})).unwrap();
+    let [(vertical, _)] = guides(&s)[..] else { panic!("one ruler guide") };
+    assert!(!vertical && one(&s).slant().is_none(), "a quarter turn in all makes it horizontal: {:?}", one(&s));
+    s.execute("edit.undo", &json!({})).unwrap();
+    s.execute("edit.undo", &json!({})).unwrap();
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(guides(&s), vec![(true, 100.0)]);
+    assert!(s.execute("guide.list", &json!({})).unwrap()[0].get("angle").is_none(), "a vertical guide lists no angle");
+}
+
+/// With `guideLines: false`, a selected ruler guide rotated to 30° becomes a selected guide path
+/// along the turned line; Transform Again turns that path on, and undo gives the ruler guide back.
+#[test]
+fn rotating_a_ruler_guide_without_guide_lines_makes_a_guide_path() {
+    let mut s = session();
+    s.execute("guide.add", &json!({"vertical": true, "pos": 100})).unwrap();
+    let line = s.doc().unwrap().doc.guide_line(&s.doc().unwrap().doc.ruler_guides()[0]).unwrap();
+    s.execute("guide.select", &json!({"indexes": [0]})).unwrap();
+    let n = undo_len(&s);
+    s.execute("object.rotate", &json!({"angle": 30, "guideLines": false})).unwrap();
+    assert_eq!(undo_len(&s), n + 1);
+    assert!(guides(&s).is_empty(), "the ruler guide is replaced");
+    let [path] = selected(&s)[..] else { panic!("one guide path selected") };
+    assert!(selected_guides(&s).is_empty());
+    let (ends, guide) = line_ends(&s, path);
+    assert!(guide, "the path is a guide");
+    let (mid, len) = (line.0.midpoint(line.1), line.0.distance(line.1));
+    let (a, b) = (craft_geom::Point::new(ends[0].0, ends[0].1), craft_geom::Point::new(ends[1].0, ends[1].1));
+    assert!(a.midpoint(b).distance(mid) < 1e-6 && close(a.distance(b), len), "it turns about its middle");
+    // Counter-clockwise on the page: the downward vertical line now points 30° toward the right.
+    assert!(close(line_angle(&ends), 60.0), "{ends:?}");
+    // Its bounding box turned with it: the box angle is the turn, which `absolute` reads.
+    assert!(close(node(&s, path).bbox_angle, 30.0), "{}", node(&s, path).bbox_angle);
+    s.execute("object.transformAgain", &json!({})).unwrap();
+    assert!(close(line_angle(&line_ends(&s, path).0), 30.0));
+    assert!(close(node(&s, path).bbox_angle, 60.0), "{}", node(&s, path).bbox_angle);
+    // An absolute 0° stands it upright again, about its middle.
+    s.execute("object.rotate", &json!({"angle": 0, "absolute": true})).unwrap();
+    let (ends, _) = line_ends(&s, path);
+    assert!(close(line_angle(&ends), 90.0), "{ends:?}");
+    assert!(close(ends[0].0, 100.0) && close(ends[1].0, 100.0), "{ends:?}");
+    s.execute("edit.undo", &json!({})).unwrap();
+    s.execute("edit.undo", &json!({})).unwrap();
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(guides(&s), vec![(true, 100.0)]);
+    assert!(s.doc().unwrap().doc.node(path).is_none());
+}
+
+/// A horizontal and a vertical ruler guide reflected with art across a slanted axis with `guideLines: false` become
+/// guide paths whose boxes turn as the art's box does, so the selection box keeps that angle.
+#[test]
+fn reflecting_ruler_guides_keeps_their_box_axes_together() {
+    let mut s = session();
+    let a = rect(&mut s, 300.0, 100.0, 100.0, 50.0);
+    s.execute("guide.add", &json!({"vertical": false, "pos": 45})).unwrap();
+    s.execute("guide.add", &json!({"vertical": true, "pos": 100})).unwrap();
+    sel(&mut s, &[a]);
+    s.execute("guide.select", &json!({"indexes": [0, 1], "toggle": true})).unwrap();
+    s.execute("object.reflect", &json!({"axis": 75, "guideLines": false})).unwrap();
+    assert!(guides(&s).is_empty(), "both ruler guides become paths");
+    let paths: Vec<NodeId> = selected(&s).into_iter().filter(|id| *id != a).collect();
+    assert_eq!(paths.len(), 2, "both guide paths are selected with the art");
+    for id in &paths {
+        assert!(matches!(node(&s, *id).kind, NodeKind::Path { guide: true, .. }), "the path is a guide");
+    }
+    let angle = node(&s, a).bbox_angle;
+    assert!(!close(angle, 0.0), "the art's box turns: {angle}");
+    for id in &paths {
+        assert!(close(node(&s, *id).bbox_angle, angle), "each guide path's box turns as the art's: {}", node(&s, *id).bbox_angle);
+    }
+    let all = selected(&s);
+    assert!(close(s.doc().unwrap().doc.bbox_angle(&all), angle), "the selection box keeps that angle");
+}
+
+/// A rotation notes `guideBox` in the journal, whatever is selected, and its replay turns a guide path's box as the
+/// command did; `guideBox: false` leaves the box square, is kept in the journal and is repeated by Transform Again. A
+/// move notes nothing. A saved step without `guideBox`
+/// (recorded before guide paths' boxes turned) leaves the box square to the page, so an absolute 45° recorded after it
+/// turns the line as far as when it was recorded.
+#[test]
+fn a_saved_rotate_without_guide_box_keeps_the_guide_path_square() {
+    let turned = |s: &mut Session, guide_box: Option<bool>| {
+        s.execute("guide.add", &json!({"vertical": false, "pos": 100})).unwrap();
+        s.execute("guide.select", &json!({"indexes": [0]})).unwrap();
+        let mut p = json!({"angle": 30});
+        if let Some(on) = guide_box {
+            p["guideBox"] = json!(on);
+        }
+        s.replay("object.rotate", &p).unwrap();
+        let [path] = selected(s)[..] else { panic!("one guide path selected") };
+        path
+    };
+    let mut s = session();
+    s.execute("guide.add", &json!({"vertical": false, "pos": 100})).unwrap();
+    s.execute("guide.select", &json!({"indexes": [0]})).unwrap();
+    s.execute("object.rotate", &json!({"angle": 30})).unwrap();
+    assert_eq!(s.journal.last().unwrap().1["guideBox"], true, "{:?}", s.journal.last());
+    assert_eq!(s.journal.last().unwrap().1["guideLines"], true, "{:?}", s.journal.last());
+    // Transforms of art alone note it too, even when the resolved matrix is axis-aligned, so replaying on another
+    // selection turns the guide path's box. A move always translates and notes nothing.
+    let r = rect(&mut s, 0.0, 0.0, 10.0, 10.0);
+    sel(&mut s, &[r]);
+    s.execute("object.rotate", &json!({"angle": 30})).unwrap();
+    assert_eq!(s.journal.last().unwrap().1["guideBox"], true, "{:?}", s.journal.last());
+    // This resolves to a quarter turn here, but replaying on unrotated art would turn by 120 degrees.
+    s.execute("object.rotate", &json!({"angle": 120, "absolute": true})).unwrap();
+    assert_eq!(s.journal.last().unwrap().1["guideBox"], true, "{:?}", s.journal.last());
+    s.execute("object.scale", &json!({"sx": 150, "basis": "page"})).unwrap();
+    assert_eq!(s.journal.last().unwrap().1["guideBox"], true, "{:?}", s.journal.last());
+    s.execute("object.move", &json!({"dx": 5, "dy": 0})).unwrap();
+    assert!(s.journal.last().unwrap().1.get("guideBox").is_none(), "{:?}", s.journal.last());
+    assert!(s.journal.last().unwrap().1.get("guideLines").is_none(), "{:?}", s.journal.last());
+    s.execute("object.nudge", &json!({"dx": 1, "dy": 0})).unwrap();
+    assert!(s.journal.last().unwrap().1.get("guideBox").is_none(), "{:?}", s.journal.last());
+    // guideBox: false leaves the box square, the journal keeps the false, and Transform Again repeats it.
+    let mut s = session();
+    s.execute("guide.add", &json!({"vertical": false, "pos": 100})).unwrap();
+    s.execute("guide.add", &json!({"vertical": false, "pos": 300})).unwrap();
+    s.execute("guide.select", &json!({"indexes": [0]})).unwrap();
+    s.execute("object.rotate", &json!({"angle": 30, "guideBox": false, "guideLines": false})).unwrap();
+    let [path] = selected(&s)[..] else { panic!("one guide path selected") };
+    assert!(close(node(&s, path).bbox_angle, 0.0), "guideBox false: {}", node(&s, path).bbox_angle);
+    assert_eq!(s.journal.last().unwrap().1["guideBox"], false, "{:?}", s.journal.last());
+    assert_eq!(s.journal.last().unwrap().1["guideLines"], false, "{:?}", s.journal.last());
+    sel(&mut s, &[]);
+    s.execute("guide.select", &json!({"indexes": [0]})).unwrap();
+    s.execute("object.transformAgain", &json!({})).unwrap();
+    let [again] = selected(&s)[..] else { panic!("the second guide path selected") };
+    assert!(again != path && close(node(&s, again).bbox_angle, 0.0), "Transform Again: {}", node(&s, again).bbox_angle);
+    assert_eq!(s.journal.last().unwrap().1["guideBox"], false, "{:?}", s.journal.last());
+    assert!(s.execute("object.rotate", &json!({"angle": 30, "guideBox": 1})).is_err(), "guideBox must be a bool");
+    assert!(s.execute("object.rotate", &json!({"angle": 30, "guideLines": 1})).is_err(), "guideLines must be a bool");
+    // An old saved repeat leaves the new guide path's box square even after a live rotation stored true.
+    let mut s = session();
+    s.execute("guide.add", &json!({"vertical": false, "pos": 100})).unwrap();
+    s.execute("guide.add", &json!({"vertical": false, "pos": 300})).unwrap();
+    s.execute("guide.select", &json!({"indexes": [0]})).unwrap();
+    s.execute("object.rotate", &json!({"angle": 30, "guideLines": false})).unwrap();
+    let [path] = selected(&s)[..] else { panic!("one guide path selected") };
+    assert!(close(node(&s, path).bbox_angle, 30.0), "default rotation: {}", node(&s, path).bbox_angle);
+    sel(&mut s, &[]);
+    s.execute("guide.select", &json!({"indexes": [0]})).unwrap();
+    s.replay("object.transformAgain", &json!({})).unwrap();
+    let [again] = selected(&s)[..] else { panic!("the second guide path selected") };
+    assert!(again != path && close(node(&s, again).bbox_angle, 0.0), "an old saved repeat: {}", node(&s, again).bbox_angle);
+    // Store true again so a null option must apply the same legacy fallback as an omitted key.
+    s.execute("object.rotate", &json!({"angle": 30})).unwrap();
+    sel(&mut s, &[]);
+    s.execute("guide.add", &json!({"vertical": false, "pos": 500})).unwrap();
+    s.execute("guide.select", &json!({"indexes": [0]})).unwrap();
+    s.replay("object.transformAgain", &json!({"guideBox": null})).unwrap();
+    let [null_again] = selected(&s)[..] else { panic!("the third guide path selected") };
+    assert!(null_again != again && close(node(&s, null_again).bbox_angle, 0.0), "a null saved repeat: {}", node(&s, null_again).bbox_angle);
+    let mut s = session();
+    let path = turned(&mut s, Some(true));
+    assert!(close(node(&s, path).bbox_angle, 30.0), "a replay noted with guideBox: {}", node(&s, path).bbox_angle);
+    let mut s = session();
+    let path = turned(&mut s, None);
+    assert!(close(node(&s, path).bbox_angle, 0.0), "an old saved step: {}", node(&s, path).bbox_angle);
+    s.replay("object.rotate", &json!({"angle": 45, "absolute": true})).unwrap();
+    assert!(close(line_angle(&line_ends(&s, path).0), 180.0 - 75.0), "{:?}", line_ends(&s, path).0);
+}
+
+/// A ruler guide turned by a quarter turn stays a ruler guide, horizontal now, through the same
+/// middle; a turn of 0 changes nothing and records no undo step; a copy leaves the guide where it
+/// was; and locked guides cannot be rotated.
+#[test]
+fn ruler_guides_turned_square_stay_ruler_guides() {
+    let mut s = session();
+    s.execute("guide.add", &json!({"vertical": true, "pos": 100})).unwrap();
+    let mid = {
+        let d = &s.doc().unwrap().doc;
+        let (a, b) = d.guide_line(&d.ruler_guides()[0]).unwrap();
+        a.midpoint(b)
+    };
+    s.execute("guide.select", &json!({"indexes": [0]})).unwrap();
+    let n = undo_len(&s);
+    s.execute("object.rotate", &json!({"angle": 0})).unwrap();
+    assert_eq!((guides(&s), undo_len(&s)), (vec![(true, 100.0)], n));
+    // Guides alone have no bounding box angle for `absolute` to set.
+    assert!(s.execute("object.rotate", &json!({"angle": 90, "absolute": true})).is_err());
+    assert_eq!((guides(&s), undo_len(&s)), (vec![(true, 100.0)], n));
+    s.execute("object.rotate", &json!({"angle": 90})).unwrap();
+    let [(vertical, pos)] = guides(&s)[..] else { panic!("one ruler guide") };
+    assert!(!vertical && close(pos, mid.y), "{pos}");
+    assert_eq!((selected_guides(&s), undo_len(&s)), (vec![0], n + 1));
+    // A copy at 45° adds an angled ruler guide, selected, and keeps the first one.
+    s.execute("object.rotate", &json!({"angle": 45, "copy": true})).unwrap();
+    assert_eq!(guides(&s).len(), 2);
+    assert!(selected(&s).is_empty());
+    assert_eq!(selected_guides(&s), vec![1], "the copy is selected");
+    let copy = s.doc().unwrap().doc.ruler_guides()[1].clone();
+    assert!(copy.slant().is_some_and(|a| close(a.abs(), 45.0)), "{copy:?}");
+    // Locked guides are deselected, and nothing is left to rotate.
+    s.execute("guide.select", &json!({"indexes": [0]})).unwrap();
+    s.execute("view.guides.lock", &json!({"locked": true})).unwrap();
+    assert!(s.execute("object.rotate", &json!({"angle": 30})).is_err());
+    assert_eq!(guides(&s).len(), 2);
+}
+
+/// Art and a ruler guide selected together rotate about the center of the art's box and the
+/// guide's line together, and the angled guide survives a save and reopen as an angled ruler guide.
+#[test]
+fn a_ruler_guide_rotates_with_the_selected_art() {
+    let mut s = session();
+    let a = rect(&mut s, 300.0, 100.0, 100.0, 100.0);
+    s.execute("guide.add", &json!({"vertical": false, "pos": 50})).unwrap();
+    sel(&mut s, &[a]);
+    s.execute("guide.select", &json!({"indexes": [0], "toggle": true})).unwrap();
+    assert_eq!((selected(&s), selected_guides(&s)), (vec![a], vec![0]));
+    let center = {
+        let d = &s.doc().unwrap().doc;
+        let (p, q) = d.guide_line(&d.ruler_guides()[0]).unwrap();
+        Rect::from_points(p, q).union(bounds(&s, a)).center()
+    };
+    s.execute("object.rotate", &json!({"angle": 90})).unwrap();
+    let [(vertical, pos)] = guides(&s)[..] else { panic!("one ruler guide") };
+    assert!(vertical && close(pos, center.x + (50.0 - center.y)), "{pos}");
+    let turned = bounds(&s, a);
+    assert!(close(turned.center().x, center.x + (150.0 - center.y)), "{turned:?}");
+    s.execute("object.rotate", &json!({"angle": 20})).unwrap();
+    assert_eq!((selected(&s), selected_guides(&s)), (vec![a], vec![0]), "the guide stays a selected ruler guide");
+    let turned = s.doc().unwrap().doc.ruler_guides()[0].clone();
+    // The vertical guide turned 20° more runs at 110°, which is -70°.
+    assert!(turned.slant().is_some_and(|angle| close(angle, -70.0)), "{turned:?}");
+    let back = vectorcraft_format::load(&vectorcraft_format::save(&s.doc().unwrap().doc, false)).unwrap();
+    let [saved] = &back.ruler_guides()[..] else { panic!("one ruler guide reopened") };
+    assert_eq!((saved.vertical, saved.pos, saved.angle, saved.id), (turned.vertical, turned.pos, turned.angle, turned.id), "it reopens as it was");
+    // With anchors selected with Direct Selection, the selected guide turns with them.
+    s.execute("guide.add", &json!({"vertical": true, "pos": 600})).unwrap();
+    s.execute("select.anchors", &json!({"id": a.0, "anchors": [[0, 1]], "mode": "set"})).unwrap();
+    s.execute("guide.select", &json!({"indexes": [1], "toggle": true})).unwrap();
+    assert!(!s.doc().unwrap().selection.anchors.is_empty());
+    s.execute("object.rotate", &json!({"angle": 90})).unwrap();
+    assert!(!guides(&s)[1].0, "the vertical guide is horizontal now: {:?}", guides(&s));
+    // With guideLines false, an oblique turn of direct-selected anchors turns the guide path's box unless guideBox is
+    // false.
+    for (params, angle) in [(json!({"angle": 30, "guideLines": false}), 30.0), (json!({"angle": 30, "guideBox": false, "guideLines": false}), 0.0)] {
+        let mut s = session();
+        let a = rect(&mut s, 300.0, 100.0, 100.0, 100.0);
+        s.execute("guide.add", &json!({"vertical": true, "pos": 600})).unwrap();
+        s.execute("select.anchors", &json!({"id": a.0, "anchors": [[0, 1]], "mode": "set"})).unwrap();
+        s.execute("guide.select", &json!({"indexes": [0], "toggle": true})).unwrap();
+        assert!(!s.doc().unwrap().selection.anchors.is_empty());
+        s.execute("object.rotate", &params).unwrap();
+        assert!(guides(&s).is_empty(), "the ruler guide becomes a guide path");
+        let paths: Vec<NodeId> = selected(&s).into_iter().filter(|id| *id != a).collect();
+        let [path] = paths[..] else { panic!("the guide path is selected with the anchors") };
+        assert!(close(node(&s, path).bbox_angle, angle), "{}: {}", params, node(&s, path).bbox_angle);
+    }
+}
+
+/// The reply to a transform with `guideLines: false` lists the guide paths it makes of ruler guides: for a guide
+/// alone, with a copy, beside selected art and beside direct-selected anchors.
+#[test]
+fn a_transform_replies_with_the_guide_paths_it_makes() {
+    fn reply_ids(r: &Value) -> Vec<NodeId> {
+        r["ids"].as_array().unwrap().iter().map(|v| NodeId(v.as_u64().unwrap())).collect()
+    }
+    let mut s = session();
+    s.execute("guide.add", &json!({"vertical": true, "pos": 100})).unwrap();
+    s.execute("guide.select", &json!({"indexes": [0]})).unwrap();
+    // A copy keeps the ruler guide and adds a guide path, the only new object.
+    let r = s.execute("object.rotate", &json!({"angle": 45, "copy": true, "guideLines": false})).unwrap();
+    let [copy] = selected(&s)[..] else { panic!("the copy is selected") };
+    assert_eq!(reply_ids(&r), vec![copy]);
+    // Without a copy the guide becomes a guide path.
+    s.execute("guide.select", &json!({"indexes": [0]})).unwrap();
+    let r = s.execute("object.rotate", &json!({"angle": 30, "guideLines": false})).unwrap();
+    let [path] = selected(&s)[..] else { panic!("one guide path selected") };
+    assert_ne!(path, copy);
+    assert_eq!(reply_ids(&r), vec![path]);
+    // With art selected, the reply lists the art and then the guide path.
+    let a = rect(&mut s, 300.0, 100.0, 100.0, 100.0);
+    s.execute("guide.add", &json!({"vertical": false, "pos": 50})).unwrap();
+    sel(&mut s, &[a]);
+    s.execute("guide.select", &json!({"indexes": [0], "toggle": true})).unwrap();
+    let r = s.execute("object.rotate", &json!({"angle": 20, "guideLines": false})).unwrap();
+    let paths: Vec<NodeId> = selected(&s).into_iter().filter(|id| *id != a).collect();
+    let [mixed] = paths[..] else { panic!("the guide path is selected with the art") };
+    assert_eq!(reply_ids(&r), vec![a, mixed]);
+    // With direct-selected anchors, the guide path joins the reply too.
+    s.execute("guide.add", &json!({"vertical": true, "pos": 600})).unwrap();
+    s.execute("select.anchors", &json!({"id": a.0, "anchors": [[0, 1]], "mode": "set"})).unwrap();
+    s.execute("guide.select", &json!({"indexes": [0], "toggle": true})).unwrap();
+    assert!(!s.doc().unwrap().selection.anchors.is_empty());
+    let r = s.execute("object.rotate", &json!({"angle": 30, "guideLines": false})).unwrap();
+    let anchored: Vec<NodeId> = selected(&s).into_iter().filter(|id| *id != a).collect();
+    let [made] = anchored[..] else { panic!("the guide path is selected with the path") };
+    assert!(line_ends(&s, made).1, "it is a guide path");
+    assert!(reply_ids(&r).contains(&made), "{r}");
+}
+
 #[test]
 fn ruler_guides_and_lock() {
     let mut s = session();
     assert_eq!(s.execute("guide.add", &json!({"vertical": false, "pos": 50})).unwrap()["index"], 0);
     s.execute("guide.move", &json!({"index": 0, "pos": 70})).unwrap();
-    assert_eq!(s.doc().unwrap().doc.guides[0].pos, 70.0);
+    assert_eq!(s.doc().unwrap().doc.ruler_guides()[0].pos, 70.0);
     assert_eq!(s.execute("view.guides.lock", &json!({})).unwrap()["locked"], true);
     assert!(s.guides_locked());
     assert!(matches!(s.execute("guide.remove", &json!({"index": 0})), Err(EngineError::Disabled(..))));
     s.execute("view.guides.lock", &json!({})).unwrap();
     s.execute("guide.remove", &json!({"index": 0})).unwrap();
-    assert!(s.doc().unwrap().doc.guides.is_empty());
+    assert!(s.doc().unwrap().doc.ruler_guides().is_empty());
     assert!(s.execute("guide.remove", &json!({"index": 0})).is_err());
+}
+
+/// While guides are locked, a guide dragged out of a ruler and `guide.add` still make new guides,
+/// each in one undo step and not selected. The ruler guides and guide paths in the document, the
+/// new guides included, can't be selected, moved or deleted.
+#[test]
+fn new_guides_can_be_made_while_guides_are_locked() {
+    use vectorcraft_tools::{PointerEvent, PointerKind};
+    let mut s = session();
+    let path = guide_path(&mut s, 300.0);
+    s.execute("guide.add", &json!({"vertical": false, "pos": 50})).unwrap();
+    s.execute("select.none", &json!({})).unwrap();
+    s.execute("view.guides.lock", &json!({"locked": true})).unwrap();
+    let v = ViewInfo { smart_guides: false, ..Default::default() };
+    let n = undo_len(&s);
+    s.ruler_guide(true, &PointerEvent::new(PointerKind::Drag, 153.0, 30.0), true, v).unwrap();
+    s.ruler_guide(true, &PointerEvent::new(PointerKind::Up, 153.0, 30.0), true, v).unwrap();
+    assert_eq!(guides(&s), [(false, 50.0), (true, 153.0)]);
+    assert_eq!(undo_len(&s), n + 1);
+    assert_eq!(s.doc().unwrap().history.undo.last().unwrap().label, "New Guide");
+    assert_eq!(s.execute("guide.add", &json!({"vertical": true, "pos": 200})).unwrap()["index"], 2);
+    assert_eq!(guides(&s).len(), 3);
+    assert_eq!(selected_guides(&s), Vec::<usize>::new());
+    for (id, params) in [
+        ("guide.select", json!({"indexes": [1]})),
+        ("guide.move", json!({"index": 1, "pos": 170})),
+        ("guide.remove", json!({"index": 1})),
+        ("guide.setLayer", json!({"index": 1, "layer": s.doc().unwrap().current_layer().unwrap().0})),
+    ] {
+        assert!(matches!(s.execute(id, &params), Err(EngineError::Disabled(..))), "{id}");
+    }
+    assert_eq!(guides(&s).len(), 3);
+    sel(&mut s, &[path]);
+    assert!(selected(&s).is_empty(), "a guide path can't be selected");
 }
 
 #[test]
@@ -3548,12 +5260,13 @@ fn invalid_guide_lock_parameters_keep_guides_selected() {
     for params in [json!({"locked": "false"}), json!({"locked": 1})] {
         assert!(s.execute("view.guides.lock", &params).is_err(), "accepted {params}");
         assert!(!s.guides_locked(), "locked guides for {params}");
-        assert_eq!(s.doc().unwrap().selection.guides, vec![0], "cleared selection for {params}");
+        assert_eq!(selected_guides(&s), vec![0], "cleared selection for {params}");
         assert_eq!(s.doc().unwrap().history.undo.len(), before_undo, "recorded undo for {params}");
     }
-    // Left out, or null as for every command, it toggles.
+    // Left out, it toggles; a null is refused.
+    assert!(s.execute("view.guides.lock", &json!({"locked": null})).is_err());
     assert_eq!(s.execute("view.guides.lock", &json!(null)).unwrap(), json!({"locked": true}));
-    assert_eq!(s.execute("view.guides.lock", &json!({"locked": null})).unwrap(), json!({"locked": false}));
+    assert_eq!(s.execute("view.guides.lock", &json!({})).unwrap(), json!({"locked": false}));
 }
 
 /// #1534: Lock Guides locks the paths made into guides too: they can't be selected (so neither
@@ -3574,6 +5287,38 @@ fn locked_guides_lock_guide_paths() {
     assert_eq!(selected(&s), vec![a, b]);
     s.execute("view.guides.lock", &json!({"locked": true})).unwrap();
     assert_eq!(selected(&s), vec![b]);
+}
+
+/// A guide path added to the selection after another object stays unselected while Lock Guides is
+/// on, and is selected once it is off.
+#[test]
+fn a_guide_path_added_after_another_object_stays_unselected_while_guides_are_locked() {
+    let mut s = session();
+    let b = rect(&mut s, 20.0, 20.0, 10.0, 10.0);
+    let g = guide_path(&mut s, 0.0);
+    s.execute("view.guides.lock", &json!({"locked": true})).unwrap();
+    for id in [b, g] {
+        s.execute("select.add", &json!({"ids": [id.0]})).unwrap();
+    }
+    assert_eq!(selected(&s), vec![b]);
+    s.execute("view.guides.lock", &json!({"locked": false})).unwrap();
+    s.execute("select.add", &json!({"ids": [g.0]})).unwrap();
+    assert_eq!(selected(&s), vec![b, g]);
+}
+
+/// An id that names no object and a ruler guide's id, added to a selection after another object,
+/// leave the selection as a whole new selection of the same ids would.
+#[test]
+fn a_missing_object_and_a_ruler_guide_added_after_another_object_stay_unselected() {
+    let mut s = session();
+    let (b, c) = (rect(&mut s, 20.0, 20.0, 10.0, 10.0), rect(&mut s, 40.0, 20.0, 10.0, 10.0));
+    s.execute("guide.add", &json!({"vertical": true, "pos": 100})).unwrap();
+    let guide = s.doc().unwrap().doc.ruler_guides()[0].id.unwrap();
+    s.execute("select.none", &json!({})).unwrap();
+    s.execute("select.add", &json!({"ids": [b.0]})).unwrap();
+    let missing = NodeId(u64::MAX);
+    s.select(|_, sel| sel.objects.extend([missing, guide, c])).unwrap();
+    assert_eq!(selected(&s), vec![b, c]);
 }
 
 /// A rectangle at (`x`, 0), 10 pt wide, made into a guide; nothing is selected after.
@@ -3605,6 +5350,69 @@ fn exit_isolation_leaves_a_locked_guide_path_deselected() {
     s.execute("object.isolate", &json!({"id": g.0})).unwrap();
     s.execute("object.exitIsolation", &json!({})).unwrap();
     assert_eq!(selected(&s), vec![g]);
+}
+
+/// A ruler guide is not isolated, and isolation mode stays as it was.
+#[test]
+fn ruler_guides_are_not_isolated() {
+    let mut s = session();
+    s.execute("guide.add", &json!({"vertical": true, "pos": 50})).unwrap();
+    let guide = s.doc().unwrap().doc.ruler_guides()[0].id.unwrap();
+    let err = s.execute("object.isolate", &json!({"id": guide.0})).unwrap_err();
+    assert!(err.to_string().contains("ruler guides can't be isolated"), "{err}");
+    assert_eq!(s.doc().unwrap().isolation, None);
+}
+
+/// Exit Isolation Mode on an isolated sublayer isolates its parent layer and selects the sublayer, one
+/// layer per call, without an undo step; from the top-level layer it leaves isolation mode. `all: true`
+/// leaves from any depth, a hidden parent layer is not isolated (the call leaves), and a group in a
+/// sublayer still leaves in one call.
+#[test]
+fn exit_isolation_goes_up_one_layer_from_a_sublayer() {
+    let mut s = session();
+    let top = s.doc().unwrap().doc.layers[0].id;
+    let mid = id_of(&s.execute("layer.newSublayer", &json!({"parent": top.0})).unwrap());
+    let deep = id_of(&s.execute("layer.newSublayer", &json!({"parent": mid.0})).unwrap());
+    s.execute("layer.setCurrent", &json!({"id": deep.0})).unwrap();
+    let a = rect(&mut s, 0.0, 0.0, 10.0, 10.0);
+    let b = rect(&mut s, 20.0, 0.0, 10.0, 10.0);
+    let isolation = |s: &Session| s.doc().unwrap().isolation;
+    let exit = |s: &mut Session, p: Value| s.execute("object.exitIsolation", &p).unwrap();
+
+    s.execute("object.isolate", &json!({"id": deep.0})).unwrap();
+    let before = history(&s);
+    exit(&mut s, json!({}));
+    assert_eq!((isolation(&s), selected(&s)), (Some(mid), vec![deep]), "up from the deepest sublayer");
+    exit(&mut s, json!({}));
+    assert_eq!((isolation(&s), selected(&s)), (Some(top), vec![mid]), "up from the middle sublayer");
+    exit(&mut s, json!({}));
+    assert_eq!((isolation(&s), selected(&s)), (None, vec![top]), "out from the top-level layer");
+    assert_eq!(history(&s), before, "no undo step");
+
+    s.execute("object.isolate", &json!({"id": deep.0})).unwrap();
+    exit(&mut s, json!({"all": true}));
+    assert_eq!((isolation(&s), selected(&s)), (None, vec![deep]), "all: true");
+    s.execute("object.isolate", &json!({"id": deep.0})).unwrap();
+    exit(&mut s, json!({"all": false}));
+    assert_eq!(isolation(&s), Some(mid), "all: false");
+    for bad in [json!({"all": 1}), json!({"all": "yes"}), json!({"all": null})] {
+        let e = s.execute("object.exitIsolation", &bad).unwrap_err().to_string();
+        assert!(e.contains("`all` must be true or false"), "{bad}: {e}");
+        assert_eq!(isolation(&s), Some(mid), "{bad}: still isolated");
+    }
+
+    // A parent layer hidden while its sublayer is isolated isn't isolated: the call leaves.
+    s.execute("object.isolate", &json!({"id": deep.0})).unwrap();
+    s.execute("layer.setProps", &json!({"id": mid.0, "visible": false})).unwrap();
+    exit(&mut s, json!({}));
+    assert_eq!(isolation(&s), None, "hidden parent layer");
+    s.execute("layer.setProps", &json!({"id": mid.0, "visible": true})).unwrap();
+
+    sel(&mut s, &[a, b]);
+    let g = id_of(&s.execute("object.group", &json!({})).unwrap());
+    s.execute("object.isolate", &json!({"id": g.0})).unwrap();
+    exit(&mut s, json!({}));
+    assert_eq!((isolation(&s), selected(&s)), (None, vec![g]), "a group in a sublayer");
 }
 
 /// Undo and Redo bring back a selection without the guides, ruler guides or guide paths, that
@@ -3677,8 +5485,8 @@ fn lock_guides_deselects_the_guides_of_every_open_document() {
     assert_eq!((selected(&s), selected_guides(&s)), (vec![], vec![]));
 }
 
-/// A failed batch and a canceled undo group bring back the selection from before them, without
-/// the guide paths that Lock Guides locked inside them.
+/// A failed batch, a batch whose step panics and a canceled undo group bring back the selection from
+/// before them, without the guide paths that Lock Guides locked inside them.
 #[test]
 fn a_failed_batch_and_a_canceled_undo_group_leave_locked_guides_deselected() {
     let mut s = session();
@@ -3688,6 +5496,13 @@ fn a_failed_batch_and_a_canceled_undo_group_leave_locked_guides_deselected() {
     assert!(s.execute("command.batch", &json!({"commands": steps})).is_err());
     assert!(s.guides_locked());
     assert!(selected(&s).is_empty(), "after the failed batch");
+    s.execute("view.guides.lock", &json!({"locked": false})).unwrap();
+    sel(&mut s, &[g]);
+    let steps = json!([{"command": "view.guides.lock", "params": {"locked": true}}, {"command": "view.capsLock", "params": {"on": true}}]);
+    crate::cmd::PANIC_IN.set(Some("view.capsLock"));
+    assert!(matches!(s.execute("command.batch", &json!({"commands": steps})), Err(EngineError::Internal { .. })));
+    assert!(s.guides_locked());
+    assert!(selected(&s).is_empty(), "after the panic");
     s.execute("view.guides.lock", &json!({"locked": false})).unwrap();
     sel(&mut s, &[g]);
     s.execute("edit.undoGroup.begin", &json!({})).unwrap();
@@ -3731,11 +5546,11 @@ fn a_failed_preview_leaves_locked_guides_deselected() {
 }
 
 fn guides(s: &Session) -> Vec<(bool, f64)> {
-    s.doc().unwrap().doc.guides.iter().map(|g| (g.vertical, g.pos)).collect()
+    s.doc().unwrap().doc.ruler_guides().iter().map(|g| (g.vertical, g.pos)).collect()
 }
 
 fn selected_guides(s: &Session) -> Vec<usize> {
-    s.doc().unwrap().selection.guides.clone()
+    super::selected_guides(s)
 }
 
 /// #414: ruler guides are selected, moved, copied, nudged and deleted like art, over commands.
@@ -3752,9 +5567,11 @@ fn ruler_guides_select_move_and_delete() {
     assert!(selected(&s).is_empty());
     assert_eq!(s.execute("guide.select", &json!({"indexes": [1], "toggle": true})).unwrap()["selected"], json!([0, 1]));
     let layer = s.doc().unwrap().current_layer().unwrap().0;
+    let id = s.doc().unwrap().doc.ruler_guides()[1].id.unwrap().0;
     assert_eq!(
         s.execute("guide.list", &json!({})).unwrap()[1],
-        json!({"index": 1, "vertical": false, "pos": 50.0, "selected": true, "layer": layer, "shown": true, "editable": true})
+        json!({"index": 1, "id": id, "vertical": false, "pos": 50.0, "selected": true, "layer": layer,
+               "hidden": false, "locked": false, "shown": true, "editable": true})
     );
     assert!(s.execute("guide.select", &json!({"indexes": [7]})).is_err());
     // A move takes each selected guide along its own axis, in one undo step.
@@ -3845,10 +5662,67 @@ fn invalid_clear_guides_parameters_delete_nothing() {
     assert!(s.execute("edit.clear", &json!({"guides": "false"})).is_err());
     assert!(!s.doc().unwrap().selection.anchors.is_empty());
     assert_eq!(undo_len(&s), n);
-    // Null, as for every command, is the same as leaving `guides` out: with ids, the guides stay.
-    s.execute("edit.clear", &json!({"ids": [a.0], "guides": null})).unwrap();
+    // A null `guides` is refused; with ids and `guides` left out, the guides stay.
+    assert!(s.execute("edit.clear", &json!({"ids": [a.0], "guides": null})).is_err());
+    assert!(s.doc().unwrap().doc.node(a).is_some());
+    s.execute("edit.clear", &json!({"ids": [a.0]})).unwrap();
     assert!(s.doc().unwrap().doc.node(a).is_none());
     assert_eq!(guides(&s).len(), 1);
+}
+
+/// Run `cmd` with `params`, expect an error naming `msg`, and check that the documents, the undo
+/// history, the guides, the saved selections and the selection are as they were.
+fn refuses_wrong_type(s: &mut Session, cmd: &str, params: Value, msg: &str) {
+    let state = |s: &Session| {
+        let st = s.doc().unwrap();
+        (s.documents().len(), undo_len(s), guides(s), st.doc.saved_selections.clone(), st.selection.clone())
+    };
+    let before = state(s);
+    match s.execute(cmd, &params) {
+        Ok(v) => panic!("{cmd} accepted {params}: {v}"),
+        Err(e) => assert!(e.to_string().contains(msg), "{cmd} {params}: {e}"),
+    }
+    assert!(state(s) == before, "{cmd} changed something for {params}");
+}
+
+#[test]
+fn edit_guide_and_slice_commands_refuse_params_of_the_wrong_type() {
+    let mut s = session();
+    let a = rect(&mut s, 10.0, 10.0, 40.0, 20.0);
+    s.execute("guide.add", &json!({"vertical": true, "pos": 200})).unwrap();
+    let slice = s.execute("object.slice.fromSelection", &json!({"ids": [a.0]})).unwrap()["id"].as_u64().unwrap();
+    sel(&mut s, &[a]);
+    s.execute("select.save", &json!({"name": "A"})).unwrap();
+    s.execute("edit.copy", &json!({})).unwrap();
+    for (cmd, params, msg) in [
+        ("edit.duplicate", json!({"dx": "5"}), "`dx` must be a number, not \"5\""),
+        ("edit.duplicate", json!({"dy": true}), "`dy` must be a number, not true"),
+        ("edit.paste", json!({"dx": "5"}), "`dx` must be a number, not \"5\""),
+        ("edit.paste", json!({"dy": [1]}), "`dy` must be a number, not [1]"),
+        ("document.node", json!({"id": a.0, "summary": "yes"}), "`summary` must be true or false"),
+        ("file.close", json!({"index": "0"}), "`index` must be a non-negative integer"),
+        ("guide.add", json!({"pos": 50, "vertical": "true"}), "`vertical` must be true or false"),
+        ("guide.select", json!({"indexes": [0], "toggle": 1}), "`toggle` must be true or false"),
+        ("select.save", json!({"name": 5}), "`name` must be a string"),
+        ("select.editSaved", json!({"name": "A", "delete": "yes"}), "`delete` must be true or false"),
+        ("select.editSaved", json!({"name": "A", "newName": 5}), "`newName` must be a string"),
+    ] {
+        refuses_wrong_type(&mut s, cmd, params, msg);
+    }
+    s.execute("guide.select", &json!({"indexes": [0]})).unwrap();
+    refuses_wrong_type(&mut s, "guide.move", json!({"dx": "10"}), "`dx` must be a number, not \"10\"");
+    refuses_wrong_type(&mut s, "guide.move", json!({"dy": 5, "copy": "yes"}), "`copy` must be true or false");
+    s.execute("object.slice.select", &json!({"slices": [slice]})).unwrap();
+    refuses_wrong_type(&mut s, "object.slice.duplicate", json!({"dx": "10"}), "`dx` must be a number, not \"10\"");
+    refuses_wrong_type(&mut s, "object.slice.select", json!({"slices": [slice], "toggle": "no"}), "`toggle` must be true or false");
+    s.execute("edit.undoGroup.begin", &json!({})).unwrap();
+    refuses_wrong_type(&mut s, "edit.undoGroup.end", json!({"cancel": "yes"}), "`cancel` must be true or false");
+    refuses_wrong_type(&mut s, "edit.undoGroup.end", json!({"cancel": null}), "`cancel` must be true or false");
+    // A key left out takes its default.
+    s.execute("edit.undoGroup.end", &json!({})).unwrap();
+    s.execute("guide.select", &json!({"indexes": [0]})).unwrap();
+    s.execute("guide.move", &json!({"dx": 10})).unwrap();
+    assert_eq!(guides(&s), vec![(true, 210.0)]);
 }
 
 /// When ruler guides and art are selected together, moving the art moves the guides as well;
@@ -3963,10 +5837,12 @@ fn guides_and_art_later_cases(s: &mut Session, a: NodeId) {
     assert_eq!(guides(s).len(), 4);
     assert_eq!(guides(s)[2], (true, 210.0));
     assert_eq!(guides(s)[3], (false, 320.0));
-    assert_eq!(s.doc().unwrap().doc.layers[0].children().unwrap().len(), 2);
+    // The layer's art (its ruler guides are listed after it).
+    let art = |s: &Session| s.doc().unwrap().doc.layers[0].children().unwrap().iter().filter(|c| !c.is_ruler_guide()).count();
+    assert_eq!(art(s), 2);
     s.execute("edit.undo", &json!({})).unwrap();
     assert_eq!(guides(s).len(), 2);
-    assert_eq!(s.doc().unwrap().doc.layers[0].children().unwrap().len(), 1);
+    assert_eq!(art(s), 1);
 }
 
 /// #451: an artboard guide (`guide.add {artboard}`) runs across its artboard only, and is moved,
@@ -3979,16 +5855,19 @@ fn artboard_guides_go_with_their_artboard() {
     s.execute("guide.add", &json!({"vertical": false, "pos": 100})).unwrap();
     let list = |s: &mut Session| s.execute("guide.list", &json!({})).unwrap();
     let layer = s.doc().unwrap().current_layer().unwrap().0;
+    let ids: Vec<u64> = s.doc().unwrap().doc.ruler_guides().iter().map(|g| g.id.unwrap().0).collect();
     assert_eq!(
         list(&mut s),
         json!([
-            {"index": 0, "vertical": true, "pos": 1000.0, "selected": false, "artboard": 1, "layer": layer, "shown": true, "editable": true},
-            {"index": 1, "vertical": false, "pos": 100.0, "selected": false, "layer": layer, "shown": true, "editable": true},
+            {"index": 0, "id": ids[0], "vertical": true, "pos": 1000.0, "selected": false, "artboard": 1, "layer": layer,
+             "hidden": false, "locked": false, "shown": true, "editable": true},
+            {"index": 1, "id": ids[1], "vertical": false, "pos": 100.0, "selected": false, "layer": layer,
+             "hidden": false, "locked": false, "shown": true, "editable": true},
         ])
     );
     let spans = |s: &Session| {
         let d = &s.doc().unwrap().doc;
-        d.guides.iter().map(|g| d.guide_span(g)).collect::<Vec<_>>()
+        d.ruler_guides().iter().map(|g| d.guide_span(g)).collect::<Vec<_>>()
     };
     assert_eq!(spans(&s), [Some((0.0, 300.0)), None]);
     for bad in [json!(5), json!("x"), json!(-1)] {
@@ -4014,7 +5893,7 @@ fn artboard_guides_go_with_their_artboard() {
     // Rearranged, they follow their artboards.
     s.execute("artboard.rearrange", &json!({"columns": 4})).unwrap();
     let d = &s.doc().unwrap().doc;
-    for (g, ab) in d.guides.iter().filter_map(|g| Some((g, d.artboards.iter().find(|a| Some(a.id) == g.artboard)?))) {
+    for (g, ab) in d.ruler_guides().iter().filter_map(|g| Some((g, d.artboards.iter().find(|a| Some(a.id) == g.artboard)?))) {
         assert_eq!(g.pos - ab.rect.x0, 160.5, "{g:?} on {ab:?}");
     }
     // Deleted, the artboard takes its guides; the selected ones left stay selected.
@@ -4024,7 +5903,8 @@ fn artboard_guides_go_with_their_artboard() {
     assert_eq!((guides(&s).len(), selected_guides(&s)), (3, vec![0, 1]));
     assert_eq!(
         list(&mut s)[0],
-        json!({"index": 0, "vertical": false, "pos": 100.0, "selected": true, "layer": layer, "shown": true, "editable": true})
+        json!({"index": 0, "id": ids[1], "vertical": false, "pos": 100.0, "selected": true, "layer": layer,
+               "hidden": false, "locked": false, "shown": true, "editable": true})
     );
     assert_eq!(undo_len(&s), n + 1);
     s.execute("edit.undo", &json!({})).unwrap();
@@ -4032,6 +5912,27 @@ fn artboard_guides_go_with_their_artboard() {
     // Cut, too.
     s.execute("artboard.cut", &json!({"index": 0})).unwrap();
     assert_eq!((guides(&s).len(), selected_guides(&s)), (3, vec![0, 1]));
+}
+
+/// `guide.add` refuses an `artboard` that is not a whole number, naming the parameter, and adds no
+/// guide, null included; a whole number past the last artboard is `no such artboard`. Left out, it
+/// makes a canvas guide, and a whole number an artboard guide.
+#[test]
+fn guide_add_refuses_an_artboard_that_is_not_a_whole_number() {
+    let mut s = session();
+    s.execute("artboard.new", &json!({"x": 900, "y": 0, "width": 400, "height": 300})).unwrap();
+    let add = |s: &mut Session, artboard: Value| s.execute("guide.add", &json!({"vertical": true, "pos": 10, "artboard": artboard}));
+    for bad in [json!("1"), json!(-1), json!(1.5), json!(true), json!([1]), json!({}), json!(null)] {
+        let err = add(&mut s, bad.clone()).unwrap_err().to_string();
+        assert_eq!(err, "invalid parameters for `guide.add`: `artboard` must be a whole number", "{bad}");
+    }
+    assert_eq!(add(&mut s, json!(9)).unwrap_err().to_string(), "no such artboard");
+    assert!(s.doc().unwrap().doc.ruler_guides().is_empty());
+    s.execute("guide.add", &json!({"vertical": true, "pos": 10})).unwrap();
+    add(&mut s, json!(1)).unwrap();
+    let d = &s.doc().unwrap().doc;
+    let boards: Vec<_> = d.ruler_guides().iter().map(|g| g.artboard).collect();
+    assert_eq!(boards, [None, Some(d.artboards[1].id)]);
 }
 
 /// #451: a guide dragged out of a ruler snaps (to the art's corners, side midpoints and anchors,
@@ -4068,23 +5969,134 @@ fn guides_dragged_out_of_a_ruler_snap_and_take_the_artboard_tool_s_artboard() {
     s.ruler_guide(false, &ev(PointerKind::Drag, 1000.0, 50.0), true, v).unwrap();
     s.ruler_guide(false, &ev(PointerKind::Up, 1000.0, 50.0), true, v).unwrap();
     let layer = s.doc().unwrap().current_layer().unwrap().0;
+    let id = s.doc().unwrap().doc.ruler_guides()[1].id.unwrap().0;
     assert_eq!(
         s.execute("guide.list", &json!({})).unwrap()[1],
-        json!({"index": 1, "vertical": false, "pos": 50.0, "selected": false, "artboard": 1, "layer": layer, "shown": true, "editable": true})
+        json!({"index": 1, "id": id, "vertical": false, "pos": 50.0, "selected": false, "artboard": 1, "layer": layer,
+               "hidden": false, "locked": false, "shown": true, "editable": true})
     );
+}
+
+/// With Preferences › Guides & Grid › Artboard Guides with Cmd/Ctrl + Ruler Drag on, Cmd/Ctrl held
+/// when a guide is dragged out of a ruler makes a guide of the view's active artboard (one undo
+/// step), shown and made only where it lies within that artboard; with the Artboard tool it makes
+/// a canvas guide instead. The key counts on the drag's first event only. With the preference off,
+/// Cmd/Ctrl changes nothing.
+#[test]
+fn cmd_ruler_drags_make_guides_of_the_active_artboard_when_the_preference_is_on() {
+    use vectorcraft_tools::{Mods, PointerEvent, PointerKind};
+    let mut s = session();
+    s.execute("artboard.new", &json!({"x": 900, "y": 0, "width": 400, "height": 300})).unwrap();
+    let v = ViewInfo { artboard: 1, ..ViewInfo::default() };
+    let cmd = Mods { cmd: true, ..Mods::default() };
+    let ev = |kind, x, y, mods| PointerEvent::new(kind, x, y).with_mods(mods);
+    let owners = |s: &mut Session| -> Vec<Value> {
+        let list = s.execute("guide.list", &json!({})).unwrap();
+        list.as_array().unwrap().iter().map(|g| g.get("artboard").cloned().unwrap_or(Value::Null)).collect()
+    };
+    let drag = |s: &mut Session, view: ViewInfo, vertical: bool, at: f64, first: Mods| {
+        let (x, y) = if vertical { (at, 30.0) } else { (1000.0, at) };
+        s.ruler_guide(vertical, &ev(PointerKind::Drag, x, y, first), true, view).unwrap();
+        // Letting go of the key during the drag keeps the kind of guide.
+        s.ruler_guide(vertical, &ev(PointerKind::Up, x, y, Mods::default()), true, view).unwrap();
+    };
+
+    // Off by default: a Cmd/Ctrl drag makes a canvas guide.
+    assert!(!s.prefs.cmd_ruler_drag_artboard_guides);
+    drag(&mut s, v, true, 1010.0, cmd);
+    assert_eq!(owners(&mut s), [Value::Null]);
+
+    s.execute("prefs.set", &json!({"key": "cmdRulerDragArtboardGuides", "value": true})).unwrap();
+    let n = undo_len(&s);
+    drag(&mut s, v, true, 1020.0, cmd);
+    drag(&mut s, v, false, 120.0, cmd);
+    assert_eq!(guides(&s)[1..], [(true, 1020.0), (false, 120.0)]);
+    assert_eq!(owners(&mut s)[1..], [json!(1), json!(1)]);
+    assert_eq!(undo_len(&s), n + 2);
+    s.execute("edit.undo", &json!({})).unwrap();
+    s.execute("edit.redo", &json!({})).unwrap();
+    assert_eq!(owners(&mut s)[1..], [json!(1), json!(1)], "redo keeps the artboard");
+
+    // Outside the active artboard (left of it, and below it): no preview, no guide, no undo step.
+    let n = undo_len(&s);
+    s.ruler_guide(true, &ev(PointerKind::Drag, 500.0, 30.0, cmd), true, v).unwrap();
+    assert_eq!(guides(&s).len(), 3, "no preview");
+    s.ruler_guide(true, &ev(PointerKind::Up, 500.0, 30.0, cmd), true, v).unwrap();
+    drag(&mut s, v, false, 450.0, cmd);
+    assert_eq!((guides(&s).len(), undo_len(&s)), (3, n));
+    // Dragged in and out again: the preview goes and nothing is made.
+    s.ruler_guide(true, &ev(PointerKind::Drag, 1100.0, 30.0, cmd), true, v).unwrap();
+    assert_eq!(guides(&s).len(), 4, "the preview within the artboard");
+    s.ruler_guide(true, &ev(PointerKind::Drag, 700.0, 30.0, Mods::default()), true, v).unwrap();
+    s.ruler_guide(true, &ev(PointerKind::Up, 700.0, 30.0, Mods::default()), true, v).unwrap();
+    assert_eq!((guides(&s).len(), undo_len(&s)), (3, n));
+
+    // An active artboard the document doesn't have: nothing is made.
+    drag(&mut s, ViewInfo { artboard: 7, ..v }, true, 1030.0, cmd);
+    assert_eq!((guides(&s).len(), undo_len(&s)), (3, n));
+
+    // Without the key: a canvas guide, as before.
+    drag(&mut s, v, true, 1040.0, Mods::default());
+    assert_eq!(owners(&mut s)[3], Value::Null);
+
+    // The Artboard tool: Cmd/Ctrl makes a canvas guide, and a plain drag an artboard guide.
+    s.select_tool("artboard", v).unwrap();
+    s.set_tool_option("active", &json!(1));
+    drag(&mut s, v, true, 400.0, cmd);
+    drag(&mut s, v, true, 1050.0, Mods::default());
+    assert_eq!(guides(&s)[4..], [(true, 400.0), (true, 1050.0)]);
+    assert_eq!(owners(&mut s)[4..], [Value::Null, json!(1)]);
+}
+
+/// The rulers' origin dragged out of their corner snaps as a drawn point does: onto a shape's
+/// corner and edge, the artboard's centre, and with Snap to Point along a ruler guide; with
+/// nothing on it stays at the pointer. The drag changes nothing, and its guides go when it ends.
+#[test]
+fn the_ruler_origin_dragged_from_the_corner_snaps_as_a_drawn_point() {
+    use craft_geom::Point;
+    let mut s = session();
+    rect(&mut s, 100.0, 100.0, 100.0, 100.0);
+    s.execute("guide.add", &json!({"vertical": true, "pos": 300})).unwrap();
+    let (n, doc) = (undo_len(&s), s.doc().unwrap().doc.clone());
+    let v = ViewInfo::default();
+    let at = |s: &mut Session, x, y| s.ruler_origin_drag(Some(Point::new(x, y)), v).unwrap();
+    assert_eq!(at(&mut s, 101.5, 98.5), Point::new(100.0, 100.0), "the corner");
+    assert!(!s.overlays(v).is_empty(), "the guide showing it");
+    assert_eq!(at(&mut s, 130.0, 202.0), Point::new(130.0, 200.0), "the bottom edge");
+    assert_eq!(at(&mut s, 398.0, 301.5), Point::new(400.0, 300.0), "the artboard's centre");
+    assert_eq!(at(&mut s, 302.0, 50.0).x, 300.0, "along the ruler guide");
+    assert_eq!(s.ruler_origin_drag(None, v), None, "off the canvas");
+    assert!(s.overlays(v).is_empty());
+    assert_eq!(at(&mut s, 101.5, 98.5), Point::new(100.0, 100.0));
+    s.end_ruler_origin_drag();
+    assert!(s.overlays(v).is_empty());
+    assert_eq!((undo_len(&s), &*s.doc().unwrap().doc), (n, &*doc), "nothing changed");
+    // Nothing on: it stays at the pointer.
+    let off = ViewInfo { smart_guides: false, snap_to_point: false, ..v };
+    assert_eq!(s.ruler_origin_drag(Some(Point::new(101.5, 98.5)), off), Some(Point::new(101.5, 98.5)));
+    s.end_ruler_origin_drag();
+    // Snap to Grid: onto a gridline crossing.
+    let grid = ViewInfo { snap_to_grid: true, ..v };
+    let p = s.ruler_origin_drag(Some(Point::new(101.5, 98.5)), grid).unwrap();
+    s.end_ruler_origin_drag();
+    assert_eq!(p, Point::new(p.x.round(), p.y.round()), "{p:?}");
+    assert_ne!(p, Point::new(101.5, 98.5));
 }
 
 /// Guides saved before guides had layers are put on a layer when the document opens.
 #[test]
 fn guides_from_older_files_are_put_on_a_layer() {
     let mut s = Session::new();
-    let mut d = vectorcraft_doc::Document::new(400.0, 300.0);
-    d.guides.push(vectorcraft_doc::Guide::new(true, 50.0));
-    d.guides.push(vectorcraft_doc::Guide::new(false, 80.0));
+    // A document read with its guides on no layer, as such a file holds them.
+    let mut v = serde_json::to_value(vectorcraft_doc::Document::new(400.0, 300.0)).unwrap();
+    v["guides"] = json!([{"vertical": true, "pos": 50.0}, {"vertical": false, "pos": 80.0}]);
+    let d: vectorcraft_doc::Document = serde_json::from_value(v).unwrap();
     s.add_document(d, None);
     let st = s.doc().unwrap();
     let top = st.doc.default_layer();
-    assert!(top.is_some() && st.doc.guides.iter().all(|g| g.layer == top), "{:?}", st.doc.guides);
+    let guides = st.doc.ruler_guides();
+    assert_eq!(guides.len(), 2);
+    assert!(top.is_some() && guides.iter().all(|g| g.layer == top), "{guides:?}");
 }
 
 /// Ruler guides are layer objects: made on the current layer, hidden, locked and deleted with it,
@@ -4094,10 +6106,10 @@ fn ruler_guides_live_on_layers() {
     let mut s = session();
     let first = s.doc().unwrap().current_layer().unwrap();
     s.execute("guide.add", &json!({"vertical": true, "pos": 200})).unwrap();
-    assert_eq!(s.doc().unwrap().doc.guides[0].layer, Some(first), "on the current layer");
+    assert_eq!(s.doc().unwrap().doc.ruler_guides()[0].layer, Some(first), "on the current layer");
     let second = id_of(&s.execute("layer.new", &json!({"name": "Guides"})).unwrap());
     s.execute("guide.add", &json!({"vertical": false, "pos": 300})).unwrap();
-    assert_eq!(s.doc().unwrap().doc.guides[1].layer, Some(second), "the new layer is current");
+    assert_eq!(s.doc().unwrap().doc.ruler_guides()[1].layer, Some(second), "the new layer is current");
     assert!(s.execute("guide.add", &json!({"vertical": true, "pos": 1, "layer": 99999})).is_err());
     // Hidden or locked with its layer.
     s.execute("layer.setProps", &json!({"ids": [second.0], "visible": false})).unwrap();
@@ -4108,14 +6120,20 @@ fn ruler_guides_live_on_layers() {
     s.execute("layer.setProps", &json!({"ids": [second.0], "locked": false})).unwrap();
     // Moved to the first layer, then back.
     s.execute("guide.setLayer", &json!({"index": 1, "layer": first.0})).unwrap();
-    assert_eq!(s.doc().unwrap().doc.guides[1].layer, Some(first));
+    assert_eq!(s.doc().unwrap().doc.ruler_guides()[1].layer, Some(first));
     s.execute("guide.setLayer", &json!({"index": 1, "layer": second.0})).unwrap();
     assert!(s.execute("guide.setLayer", &json!({"index": 1, "layer": 99999})).is_err());
     // Several at once, as dragging their rows onto a layer's row does.
     s.execute("guide.setLayer", &json!({"indexes": [0, 1], "layer": first.0})).unwrap();
-    assert!(s.doc().unwrap().doc.guides.iter().all(|g| g.layer == Some(first)));
+    assert!(s.doc().unwrap().doc.ruler_guides().iter().all(|g| g.layer == Some(first)));
     s.execute("guide.setLayer", &json!({"indexes": [1], "layer": second.0})).unwrap();
     assert!(s.execute("guide.setLayer", &json!({"indexes": [7], "layer": first.0})).is_err());
+    // `indexes` that is not a list, or given with `index`, is an error; an index given twice counts once.
+    assert!(s.execute("guide.setLayer", &json!({"indexes": 0, "layer": first.0})).is_err());
+    assert!(s.execute("guide.setLayer", &json!({"index": 0, "indexes": [1], "layer": first.0})).is_err());
+    assert!(s.doc().unwrap().doc.ruler_guides().iter().map(|g| g.layer).eq([Some(first), Some(second)]));
+    assert_eq!(s.execute("guide.setLayer", &json!({"indexes": [1, 1], "layer": first.0})).unwrap()["count"], 1);
+    s.execute("guide.setLayer", &json!({"indexes": [1], "layer": second.0})).unwrap();
     // Deleting a layer deletes its guides; undo brings them back.
     s.execute("layer.delete", &json!({"ids": [second.0]})).unwrap();
     assert_eq!(guides(&s), [(true, 200.0)]);
@@ -4149,7 +6167,123 @@ fn guides_on_hidden_or_locked_layers_are_left_alone() {
     s.execute("layer.setProps", &json!({"ids": [first.0], "locked": false})).unwrap();
     // The current layer locked: the new guide goes on the top shown, unlocked layer.
     s.execute("guide.add", &json!({"vertical": true, "pos": 20})).unwrap();
-    assert_eq!(s.doc().unwrap().doc.guides[2].layer, Some(first));
+    assert_eq!(s.doc().unwrap().doc.ruler_guides()[2].layer, Some(first));
+    assert_eq!(guides(&s).len(), 3);
+}
+
+/// A guide hidden or locked on its own can't be moved, deleted or moved to another layer, and the
+/// error names the guide, not its layer; a guide on a hidden or locked layer names the layer.
+#[test]
+fn a_guide_hidden_or_locked_on_its_own_is_named_in_the_error() {
+    let mut s = session();
+    let first = s.doc().unwrap().current_layer().unwrap();
+    for pos in [100.0, 200.0] {
+        s.execute("guide.add", &json!({"vertical": true, "pos": pos})).unwrap();
+    }
+    let second = id_of(&s.execute("layer.new", &json!({})).unwrap());
+    let ids: Vec<u64> = s.doc().unwrap().doc.ruler_guides().iter().map(|g| g.id.unwrap().0).collect();
+    s.execute("layer.setProps", &json!({"ids": [ids[0]], "locked": true})).unwrap();
+    s.execute("layer.setProps", &json!({"ids": [ids[1]], "visible": false})).unwrap();
+    let own = "the guide is hidden or locked";
+    for i in [0, 1] {
+        assert_eq!(s.execute("guide.move", &json!({"index": i, "pos": 50})).unwrap_err().to_string(), own, "{i}");
+        assert_eq!(s.execute("guide.remove", &json!({"index": i})).unwrap_err().to_string(), own, "{i}");
+        assert_eq!(s.execute("guide.remove", &json!({"indexes": [i]})).unwrap_err().to_string(), own, "{i}");
+        let p = json!({"index": i, "layer": second.0});
+        assert_eq!(s.execute("guide.setLayer", &p).unwrap_err().to_string(), own, "{i}");
+    }
+    // Shown and unlocked, but on a locked layer: the error names the layer.
+    s.execute("layer.setProps", &json!({"ids": [ids[0]], "locked": false})).unwrap();
+    s.execute("layer.setProps", &json!({"ids": [first.0], "locked": true})).unwrap();
+    let e = s.execute("guide.move", &json!({"index": 0, "pos": 50})).unwrap_err().to_string();
+    assert_eq!(e, "the guide is on a hidden or locked layer");
+}
+
+/// Object › Lock › Selection and Hide › Selection lock and hide a selected ruler guide on its own,
+/// with the selected art, in one undo step; Unlock All and Show All unlock and show it again and
+/// select it as a guide. While Lock Guides is on nothing selects it, and in isolation mode Lock
+/// leaves it alone.
+#[test]
+fn lock_hide_unlock_and_show_all_reach_ruler_guides() {
+    let mut s = session();
+    let a = rect(&mut s, 0.0, 0.0, 10.0, 10.0);
+    for pos in [100.0, 200.0] {
+        s.execute("guide.add", &json!({"vertical": true, "pos": pos})).unwrap();
+    }
+    let flags = |s: &Session| s.doc().unwrap().doc.ruler_guides().iter().map(|g| (g.hidden, g.locked)).collect::<Vec<_>>();
+    let undo = |s: &Session| s.doc().unwrap().history.undo.len();
+    let clear = (false, false);
+    // A guide selected on its own: Lock locks it alone and deselects it.
+    s.execute("guide.select", &json!({"indexes": [0]})).unwrap();
+    let n = undo(&s);
+    s.execute("object.lock", &json!({})).unwrap();
+    assert_eq!((flags(&s), undo(&s)), (vec![(false, true), clear], n + 1));
+    assert!(selected_guides(&s).is_empty());
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!((flags(&s), selected_guides(&s)), (vec![clear, clear], vec![0]));
+    s.execute("edit.redo", &json!({})).unwrap();
+    assert_eq!(flags(&s)[0], (false, true));
+    // A guide and art selected together: Hide hides both, in one step.
+    sel(&mut s, &[a]);
+    s.execute("guide.select", &json!({"indexes": [1], "toggle": true})).unwrap();
+    let n = undo(&s);
+    s.execute("object.hide", &json!({})).unwrap();
+    assert_eq!((flags(&s), undo(&s)), (vec![(false, true), (true, false)], n + 1));
+    assert!(!s.doc().unwrap().doc.node(a).unwrap().visible);
+    // Unlock All and Show All reach the guides and select them as guides.
+    assert_eq!(s.execute("object.unlockAll", &json!({})).unwrap()["count"], 1);
+    assert_eq!((flags(&s)[0], selected_guides(&s), selected(&s)), (clear, vec![0], vec![]));
+    assert_eq!(s.execute("object.showAll", &json!({})).unwrap()["count"], 2);
+    assert_eq!((flags(&s), selected_guides(&s), selected(&s)), (vec![clear, clear], vec![1], vec![a]));
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(flags(&s)[1], (true, false), "Show All is one undo step");
+    s.execute("edit.redo", &json!({})).unwrap();
+    // With Lock Guides on, Unlock All unlocks a guide but leaves it unselected.
+    s.execute("guide.select", &json!({"indexes": [0]})).unwrap();
+    s.execute("object.lock", &json!({})).unwrap();
+    s.execute("view.guides.lock", &json!({"locked": true})).unwrap();
+    s.execute("object.unlockAll", &json!({})).unwrap();
+    assert_eq!((flags(&s)[0], selected_guides(&s)), (clear, vec![]));
+    s.execute("view.guides.lock", &json!({"locked": false})).unwrap();
+    // In isolation mode Lock takes only the objects inside the isolated group.
+    let b = rect(&mut s, 20.0, 0.0, 10.0, 10.0);
+    sel(&mut s, &[a, b]);
+    let g = id_of(&s.execute("object.group", &json!({})).unwrap());
+    s.execute("object.isolate", &json!({"id": g.0})).unwrap();
+    sel(&mut s, &[a]);
+    let _ = s.execute("guide.select", &json!({"indexes": [0], "toggle": true}));
+    s.execute("object.lock", &json!({})).unwrap();
+    assert!(s.doc().unwrap().doc.node(a).unwrap().locked);
+    assert_eq!(flags(&s)[0], clear);
+}
+
+/// `guide.remove` with `indexes` deletes those guides in one undo step, an index given twice
+/// once; a locked guide among them, or an unknown index, deletes nothing.
+#[test]
+fn guide_remove_takes_several_indexes() {
+    let mut s = session();
+    for pos in [100.0, 200.0, 300.0] {
+        s.execute("guide.add", &json!({"vertical": true, "pos": pos})).unwrap();
+    }
+    let id = s.doc().unwrap().doc.ruler_guides()[2].id.unwrap();
+    s.execute("layer.setProps", &json!({"ids": [id.0], "locked": true})).unwrap();
+    assert!(s.execute("guide.remove", &json!({"indexes": [0, 2]})).is_err());
+    assert!(s.execute("guide.remove", &json!({"indexes": [0, 7]})).is_err());
+    assert!(s.execute("guide.remove", &json!({"indexes": 0})).is_err());
+    assert!(s.execute("guide.remove", &json!({"index": 0, "indexes": [1]})).is_err());
+    // A list longer than 10,000 entries is refused by every guide command that takes one.
+    let long = json!(vec![0; 10_001]);
+    assert!(s.execute("guide.remove", &json!({"indexes": long})).is_err());
+    assert!(s.execute("guide.select", &json!({"indexes": long})).is_err());
+    let layer = s.doc().unwrap().doc.layers[0].id;
+    assert!(s.execute("guide.setLayer", &json!({"indexes": long, "layer": layer.0})).is_err());
+    assert_eq!(s.execute("guide.select", &json!({"indexes": vec![0; 10_000]})).unwrap()["selected"], json!([0]));
+    s.execute("select.none", &json!({})).unwrap();
+    assert_eq!(guides(&s).len(), 3);
+    let n = s.doc().unwrap().history.undo.len();
+    assert_eq!(s.execute("guide.remove", &json!({"indexes": [1, 0, 1]})).unwrap()["count"], 2);
+    assert_eq!((guides(&s), s.doc().unwrap().history.undo.len()), (vec![(true, 300.0)], n + 1));
+    s.execute("edit.undo", &json!({})).unwrap();
     assert_eq!(guides(&s).len(), 3);
 }
 
@@ -4162,7 +6296,7 @@ fn guides_go_with_their_layers_when_duplicated_merged_and_flattened() {
     s.execute("guide.add", &json!({"vertical": true, "pos": 200})).unwrap();
     let second = id_of(&s.execute("layer.new", &json!({})).unwrap());
     s.execute("guide.add", &json!({"vertical": false, "pos": 300})).unwrap();
-    let on = |s: &Session, l: NodeId| s.doc().unwrap().doc.guides_on(l).map(|(_, g)| (g.vertical, g.pos)).collect::<Vec<_>>();
+    let on = |s: &Session, l: NodeId| s.doc().unwrap().doc.guides_on(l).iter().map(|g| (g.vertical, g.pos)).collect::<Vec<_>>();
     // Duplicate Layer copies its guides onto the copy.
     let copy = s.execute("layer.duplicate", &json!({"ids": [second.0]})).unwrap()["ids"][0].as_u64().map(NodeId).unwrap();
     assert_eq!((on(&s, second), on(&s, copy)), (vec![(false, 300.0)], vec![(false, 300.0)]));
@@ -4315,7 +6449,7 @@ fn k_only(c: Color) -> f32 {
 fn document_color_mode_separates_rgb_greys_through_the_profile() {
     let (mut s, ids, _, _) = greys_document();
     s.execute("file.documentColorMode", &json!({"mode": "cmyk"})).unwrap();
-    // As Illustrator converts them: four-colour greys and a rich black.
+    // Through the profile: a mid gray in four inks and a rich black.
     let Color::Cmyk { c, m, y, k } = fill_of(&s, ids[2]) else { panic!("not CMYK") };
     assert!(c > 0.05 && m > 0.05 && y > 0.05 && k > 0.0, "a four-colour mid grey: {c} {m} {y} {k}");
     let Color::Cmyk { c, k, .. } = fill_of(&s, ids[0]) else { panic!("not CMYK") };
@@ -4462,6 +6596,130 @@ fn crop_image_trim_cuts_to_the_opaque_pixels_as_they_are() {
     assert_eq!(bounds(&s, img), b);
 }
 
+/// A crop on the pixel grid and a trim keep the samples as the file stores them (gray or color, 8
+/// or 16 bits), its compatible ICC profile and its resolution; a pixel-grid crop resampled to a
+/// resolution keeps the compatible profile and gray. Undo brings the image back.
+#[test]
+fn crop_and_trim_keep_the_samples_depth_and_icc_profile() {
+    use image::{DynamicImage, ImageEncoder as _, imageops::crop_imm};
+    // A made-up ICC profile for color space `space`.
+    let profile = |space: &[u8; 4]| {
+        let mut icc = vec![7u8; 588];
+        icc[..4].copy_from_slice(&588u32.to_be_bytes());
+        icc[12..16].copy_from_slice(b"mntr");
+        icc[16..20].copy_from_slice(space);
+        icc[36..40].copy_from_slice(b"acsp");
+        icc
+    };
+    // 40 × 30 px, transparent past the block at (10, 5)–(30, 25) px, its left column barely there.
+    let v = |x: u32, y: u32| u16::try_from(0x1234 + x * 0x0403 + y * 0x0211).unwrap();
+    let alpha = |x: u32, y: u32| match ((10..30).contains(&x) && (5..25).contains(&y), x) {
+        (false, _) => 0,
+        (true, 10) => 1,
+        (true, _) => u16::MAX,
+    };
+    let rgba16 = image::ImageBuffer::from_fn(40, 30, |x, y| image::Rgba([v(x, y), v(y, x), u16::MAX - v(x, y), alpha(x, y)]));
+    let graya16 = image::ImageBuffer::from_fn(40, 30, |x, y| image::LumaA([v(x, y), alpha(x, y)]));
+    let rgba8 = image::RgbaImage::from_fn(40, 30, |x, y| image::Rgba([(v(x, y) >> 8) as u8, 9, 200, alpha(x, y).min(255) as u8]));
+    let graya8 = image::GrayAlphaImage::from_fn(40, 30, |x, y| image::LumaA([(v(x, y) >> 8) as u8, alpha(x, y).min(255) as u8]));
+    let rgb16 = image::ImageBuffer::from_fn(40, 30, |x, y| image::Rgb([v(x, y), v(y, x), 0x00FF]));
+    let gray16 = image::ImageBuffer::from_fn(40, 30, |x, y| image::Luma([v(x, y)]));
+    // (what, the pixels, the block cut out of them)
+    let cases = [
+        ("RGBA 16", DynamicImage::ImageRgba16(rgba16.clone()), DynamicImage::ImageRgba16(crop_imm(&rgba16, 10, 5, 20, 20).to_image())),
+        ("gray and alpha 16", DynamicImage::ImageLumaA16(graya16.clone()), DynamicImage::ImageLumaA16(crop_imm(&graya16, 10, 5, 20, 20).to_image())),
+        ("RGBA 8", DynamicImage::ImageRgba8(rgba8.clone()), DynamicImage::ImageRgba8(crop_imm(&rgba8, 10, 5, 20, 20).to_image())),
+        ("gray and alpha 8", DynamicImage::ImageLumaA8(graya8.clone()), DynamicImage::ImageLumaA8(crop_imm(&graya8, 10, 5, 20, 20).to_image())),
+        ("RGB 16", DynamicImage::ImageRgb16(rgb16.clone()), DynamicImage::ImageRgb16(crop_imm(&rgb16, 10, 5, 20, 20).to_image())),
+        ("gray 16", DynamicImage::ImageLuma16(gray16.clone()), DynamicImage::ImageLuma16(crop_imm(&gray16, 10, 5, 20, 20).to_image())),
+    ];
+    for (what, px, want) in cases {
+        let icc = profile(if px.color().has_color() { b"RGB " } else { b"GRAY" });
+        let mut png = Vec::new();
+        let mut enc = image::codecs::png::PngEncoder::new(&mut png);
+        enc.set_icc_profile(icc.clone()).unwrap();
+        px.write_with_encoder(enc).unwrap();
+        let png = crate::cmd::fileio::ppi::with_png_resolution(&png, (144.0, 144.0));
+        let mut s = Session::new();
+        s.execute("document.open", &json!({"name": "art.png", "dataBase64": vectorcraft_format::base64_encode(&png)})).unwrap();
+        s.execute("select.all", &json!({})).unwrap();
+        let img = selected(&s)[0];
+        let stored = |s: &Session| {
+            let NodeKind::Image(im) = node(s, img).kind else { panic!("an image") };
+            s.doc().unwrap().doc.images[&im.key].bytes.clone()
+        };
+        let opened = stored(&s);
+        let b = bounds(&s, img);
+        let pt = b.width() / 40.0;
+        let block = Rect::new(b.x0 + 10.0 * pt, b.y0 + 5.0 * pt, b.x0 + 30.0 * pt, b.y0 + 25.0 * pt);
+        let rect = json!([block.x0, block.y0, block.width(), block.height()]);
+        // Only an image with alpha has anything to trim.
+        let runs = [(json!({ "rect": rect }), "crop"), (json!({"trim": true}), "trim")];
+        for (p, run) in runs.into_iter().take(if px.color().has_alpha() { 2 } else { 1 }) {
+            let case = format!("{what}, {run}");
+            s.execute("object.cropImage", &p).unwrap();
+            let bytes = stored(&s);
+            let (cut, kept) = vectorcraft_doc::decode::decode_within(&bytes, crate::cmd::fileio::MAX_RASTER_ALLOC).unwrap().unwrap();
+            assert!(cut == want, "{case}: {:?} pixels of {:?}", (cut.width(), cut.height()), cut.color());
+            assert_eq!(kept.as_deref(), Some(icc.as_slice()), "{case}: the ICC profile");
+            let ppi = crate::cmd::fileio::ppi::resolution(&bytes).unwrap_or_default();
+            assert!((ppi.0 - 144.0).abs() < 0.1 && (ppi.1 - 144.0).abs() < 0.1, "{case}: {ppi:?} ppi");
+            let c = bounds(&s, img);
+            assert!(close(c.x0, block.x0) && close(c.y0, block.y0) && close(c.x1, block.x1) && close(c.y1, block.y1), "{case}: {c:?}");
+            s.execute("edit.undo", &json!({})).unwrap();
+            assert!(stored(&s) == opened, "{case}: undone");
+        }
+        s.execute("object.cropImage", &json!({"rect": rect, "ppi": 18.0 / pt})).unwrap();
+        let bytes = stored(&s);
+        let (cut, kept) = vectorcraft_doc::decode::decode_within(&bytes, crate::cmd::fileio::MAX_RASTER_ALLOC).unwrap().unwrap();
+        assert_eq!((cut.width(), cut.height(), cut.color().has_color()), (5, 5, px.color().has_color()), "{what}, resampled");
+        assert_eq!(kept.as_deref(), Some(icc.as_slice()), "{what}, resampled: the ICC profile");
+    }
+}
+
+/// Trimming an image without transparent borders changes nothing, and a fully transparent
+/// image is refused without an edit, for both sample depths and both alpha layouts.
+#[test]
+fn crop_image_trim_no_op_and_transparent_failure_keep_the_original() {
+    use image::DynamicImage as D;
+    let opaque = [
+        D::ImageLuma8(image::GrayImage::from_pixel(4, 3, image::Luma([9]))),
+        D::ImageLuma16(image::ImageBuffer::from_pixel(4, 3, image::Luma([0x1234]))),
+        D::ImageRgb8(image::RgbImage::from_pixel(4, 3, image::Rgb([9, 20, 30]))),
+        D::ImageRgb16(image::ImageBuffer::from_pixel(4, 3, image::Rgb([0x1234, 20, 30]))),
+    ];
+    let alpha = [0, 1].into_iter().flat_map(|a| {
+        [
+            D::ImageLumaA8(image::GrayAlphaImage::from_pixel(4, 3, image::LumaA([9, a]))),
+            D::ImageLumaA16(image::ImageBuffer::from_pixel(4, 3, image::LumaA([0x1234, u16::from(a)]))),
+            D::ImageRgba8(image::RgbaImage::from_pixel(4, 3, image::Rgba([9, 20, 30, a]))),
+            D::ImageRgba16(image::ImageBuffer::from_pixel(4, 3, image::Rgba([0x1234, 20, 30, u16::from(a)]))),
+        ]
+        .into_iter()
+        .map(move |px| (px, a == 0))
+    });
+    for (px, transparent) in opaque.into_iter().map(|px| (px, false)).chain(alpha) {
+        let mut png = Vec::new();
+        px.write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).unwrap();
+        let mut s = Session::new();
+        s.execute("document.open", &json!({"name": "art.png", "dataBase64": vectorcraft_format::base64_encode(&png)})).unwrap();
+        s.execute("select.all", &json!({})).unwrap();
+        let img = selected(&s)[0];
+        let original = node(&s, img);
+        let before = s.doc().unwrap().history.undo.len();
+        let result = s.execute("object.cropImage", &json!({"trim": true}));
+        if transparent {
+            assert!(result.unwrap_err().to_string().contains("the image is fully transparent"));
+        } else {
+            assert_eq!(result.unwrap()["trimmed"], false);
+        }
+        assert_eq!(s.doc().unwrap().history.undo.len(), before);
+        let NodeKind::Image(im) = node(&s, img).kind else { panic!("an image") };
+        assert_eq!(node(&s, img), original);
+        assert_eq!(s.doc().unwrap().doc.images[&im.key].bytes.as_slice(), png.as_slice());
+    }
+}
+
 #[test]
 fn crop_image_trim_checks_the_rgba_size_before_decoding() {
     // 1-bit gray PNGs, header only: their samples are within the decoder's limit, and as RGBA
@@ -4481,6 +6739,22 @@ fn crop_image_trim_checks_the_rgba_size_before_decoding() {
 }
 
 #[test]
+fn crop_image_resampling_is_held_to_the_raster_allowance() {
+    use crate::cmd::menucmds::check_resample_size;
+    let max = crate::cmd::fileio::MAX_RASTER_ALLOC;
+    // 40 bytes a pixel resampled to the same size (12 + 16 + 12).
+    let side = ((max / 40) as f64).sqrt() as u32;
+    assert!(check_resample_size(side, side, side, side).is_ok());
+    let e = check_resample_size(side + 1, side + 1, side + 1, side + 1).unwrap_err().to_string();
+    assert!(e.contains(&format!("an image of {0} × {0} pixels is too large to resample", side + 1)), "{e}");
+    // A large source counts even when the result is small.
+    let wide = ((max / 12) as f64).sqrt() as u32 + 1;
+    assert!(check_resample_size(wide, wide, 1, 1).is_err());
+    assert!(check_resample_size(u32::MAX, u32::MAX, u32::MAX, u32::MAX).is_err());
+    assert!(check_resample_size(100, 100, 50, 50).is_ok());
+}
+
+#[test]
 fn crop_image_trim_leaves_a_cmyk_image_alone() {
     // CMYK images keep their ink amounts and have no alpha: nothing to cut, and not an error.
     let inks = vectorcraft_doc::cmyk::Inks::new(4, 2, [255, 0, 0, 0].repeat(8)).unwrap();
@@ -4490,4 +6764,21 @@ fn crop_image_trim_leaves_a_cmyk_image_alone() {
     s.execute("select.all", &json!({})).unwrap();
     let r = s.execute("object.cropImage", &json!({"trim": true})).unwrap();
     assert_eq!((r["trimmed"].as_bool(), r["width"].as_u64(), r["height"].as_u64()), (Some(false), Some(4), Some(2)), "{r}");
+}
+
+/// Lock Guides is not an undo step: it adds none, and undo and redo of the steps before it leave
+/// the guides locked.
+#[test]
+fn lock_guides_is_not_an_undo_step() {
+    let mut s = session();
+    let g = rect(&mut s, 200.0, 0.0, 10.0, 10.0);
+    sel(&mut s, &[g]);
+    s.execute("view.guides.make", &json!({})).unwrap();
+    let steps = s.doc().unwrap().history.undo.len();
+    s.execute("view.guides.lock", &json!({"locked": true})).unwrap();
+    assert_eq!(s.doc().unwrap().history.undo.len(), steps);
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert!(s.guides_locked());
+    s.execute("edit.redo", &json!({})).unwrap();
+    assert!(s.guides_locked());
 }

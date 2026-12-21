@@ -184,7 +184,7 @@ fn look(app: &VectorcraftApp, ctx: &egui::Context, width: f32) -> Look {
     let ppp = ctx.pixels_per_point().max(0.1);
     let target = if app.mobile.target_px > 0.0 { app.mobile.target_px / ppp } else { 44.0 };
     let m = Metrics::new(target);
-    let skin = app.mobile.skin.unwrap_or_else(|| Skin::for_dark(crate::theme::Tokens::get(ctx).dark));
+    let skin = app.mobile.skin.unwrap_or_else(|| Skin::for_dark(ctx.theme() == egui::Theme::Dark));
     Look { skin, m, phone: width < m.phone_below() }
 }
 
@@ -266,12 +266,21 @@ fn glyph_button(ui: &mut Ui, rect: Rect, id: &str, paint: &dyn Fn(&Ui, Rect, Col
 }
 
 fn icon(name: &'static str) -> impl Fn(&Ui, Rect, Color32) {
-    move |ui: &Ui, r: Rect, c: Color32| crate::icons::paint(ui, name, r, c)
+    move |ui: &Ui, r: Rect, c: Color32| paint_icon(ui, name, r, c)
 }
 
 fn title(ui: &Ui, rect: Rect, text: &str, lk: &Look) {
     let painter = ui.painter_at(rect);
-    metal::engraved_fit(&painter, rect.center(), Align2::CENTER_CENTER, text, lk.m.title_font(), lk.skin.control_text, lk.skin.control_emboss, rect.width());
+    metal::engraved_fit(
+        &painter,
+        rect.center(),
+        Align2::CENTER_CENTER,
+        text,
+        lk.m.title_font(),
+        lk.skin.control_text,
+        lk.skin.control_emboss,
+        rect.width(),
+    );
 }
 
 /// The browser's bar: its title, New and Open.
@@ -380,7 +389,7 @@ fn page_glyph(page: Page) -> impl Fn(&Ui, Rect, Color32) {
     move |ui: &Ui, r: Rect, c: Color32| match page {
         Page::Layers => glyph::layers(ui.painter(), r, c),
         Page::Properties => glyph::sliders(ui.painter(), r, c),
-        Page::Appearance => crate::icons::paint(ui, "dc-appearance", r, c),
+        Page::Appearance => paint_icon(ui, "dc-appearance", r, c),
         Page::Color => glyph::colour_wheel(ui.painter(), r, c),
     }
 }
@@ -427,14 +436,15 @@ fn bottom_bar(app: &mut VectorcraftApp, ui: &mut Ui, rect: Rect, lk: &Look) {
         let shown = if in_group { active.clone() } else { group_tool(app, slots) };
         let open = app.mobile.sheet == Some(Sheet::Tools(k));
         let paint = tool_glyph(shown.clone(), slots.iter().map(|s| s.len()).sum::<usize>() > 1);
-        let resp = metal::button(ui, r, egui::Id::unique(("mobile-group", k)), &Face::glyph(&paint), Shape2::Plain, &lk.skin, &lk.m, in_group || open, true);
+        let resp =
+            metal::button(ui, r, egui::Id::unique(("mobile-group", k)), &Face::glyph(&paint), Shape2::Plain, &lk.skin, &lk.m, in_group || open, true);
         let resp = resp.on_hover_text(tl!(category));
         if resp.clicked() {
             if in_group || open {
                 app.mobile.sheet = if open { None } else { Some(Sheet::Tools(k)) };
             } else {
                 app.select_tool(&shown);
-                crate::toolbar::remember(app, &shown);
+                remember(app, &shown);
             }
         }
     }
@@ -453,13 +463,18 @@ fn bottom_bar(app: &mut VectorcraftApp, ui: &mut Ui, rect: Rect, lk: &Look) {
 /// The tool a group shows when another group's tool is active: the one last chosen in it.
 fn group_tool(app: &VectorcraftApp, slots: &[&[&'static str]]) -> String {
     let first = slots.first().and_then(|s| s.first()).copied().unwrap_or("selection");
-    app.ui.slot_tool.get(first).filter(|id| slots.iter().any(|s| s.contains(&id.as_str()))).cloned().unwrap_or_else(|| first.to_string())
+    app.ui
+        .tools_last_used
+        .get(crate::toolbar::slot_id(first))
+        .filter(|id| slots.iter().any(|s| s.contains(&id.as_str())))
+        .cloned()
+        .unwrap_or_else(|| first.to_string())
 }
 
 fn tool_glyph(tool: String, more: bool) -> impl Fn(&Ui, Rect, Color32) {
     move |ui: &Ui, r: Rect, c: Color32| {
         if let Some(info) = vectorcraft_tools::tool_info(&tool) {
-            crate::icons::paint(ui, crate::icons::tool_icon(info.icon), r, c);
+            paint_icon(ui, crate::icons::tool_icon(info.icon), r, c);
         }
         if more {
             // The corner triangle of a tool with others in its group, as the desktop's.
@@ -502,10 +517,16 @@ fn tool_rail(app: &mut VectorcraftApp, ui: &mut Ui, rect: Rect, canvas: Rect, lk
                 let shown = if is_active {
                     active.clone()
                 } else {
-                    app.ui.slot_tool.get(slot[0]).filter(|id| slot.contains(&id.as_str())).cloned().unwrap_or_else(|| slot[0].to_string())
+                    app.ui
+                        .tools_last_used
+                        .get(crate::toolbar::slot_id(slot[0]))
+                        .filter(|id| slot.contains(&id.as_str()))
+                        .cloned()
+                        .unwrap_or_else(|| slot[0].to_string())
                 };
                 let paint = tool_glyph(shown.clone(), slot.len() > 1);
-                let resp = metal::button(ui, r, egui::Id::unique(("mobile-rail", k)), &Face::glyph(&paint), Shape2::Plain, &lk.skin, &lk.m, is_active, true);
+                let resp =
+                    metal::button(ui, r, egui::Id::unique(("mobile-rail", k)), &Face::glyph(&paint), Shape2::Plain, &lk.skin, &lk.m, is_active, true);
                 let tip = vectorcraft_tools::tool_info(&shown).map(|i| tl!(i.label).to_string()).unwrap_or_default();
                 let resp = resp.on_hover_text(tip);
                 if resp.clicked() {
@@ -514,7 +535,7 @@ fn tool_rail(app: &mut VectorcraftApp, ui: &mut Ui, rect: Rect, canvas: Rect, lk
                     } else {
                         app.mobile.flyout = None;
                         app.select_tool(&shown);
-                        crate::toolbar::remember(app, &shown);
+                        remember(app, &shown);
                     }
                 }
                 if app.mobile.flyout == Some(k) {
@@ -548,7 +569,7 @@ fn tool_rail(app: &mut VectorcraftApp, ui: &mut Ui, rect: Rect, canvas: Rect, lk
                 let colour = if *tool == active || resp.is_pointer_button_down_on() { Color32::WHITE } else { text };
                 if let Some(info) = vectorcraft_tools::tool_info(tool) {
                     let ir = Rect::from_center_size(pos2(r.left() + t * 0.5, r.center().y), egui::Vec2::splat(t * 0.45));
-                    crate::icons::paint(ui, crate::icons::tool_icon(info.icon), ir, colour);
+                    paint_icon(ui, crate::icons::tool_icon(info.icon), ir, colour);
                     ui.painter().text(pos2(r.left() + t, r.center().y), Align2::LEFT_CENTER, tl!(info.label), lk.m.label_font(), colour);
                 }
                 if resp.clicked() {
@@ -558,7 +579,7 @@ fn tool_rail(app: &mut VectorcraftApp, ui: &mut Ui, rect: Rect, canvas: Rect, lk
         });
         if let Some(tool) = chosen {
             app.select_tool(tool);
-            crate::toolbar::remember(app, tool);
+            remember(app, tool);
             app.mobile.flyout = None;
         } else if ui.input(|i| i.pointer.any_pressed() && i.pointer.press_origin().is_some_and(|p| !area.contains(p) && !rect.contains(p))) {
             // A tap elsewhere puts it away.
@@ -589,7 +610,7 @@ fn tools_sheet(app: &mut VectorcraftApp, ui: &mut Ui, group: usize, lk: &Look) {
             let colour = if lit { Color32::WHITE } else { text };
             if let Some(info) = vectorcraft_tools::tool_info(tool) {
                 let ir = Rect::from_center_size(pos2(c.center().x, c.top() + c.height() * 0.38), egui::Vec2::splat(t * 0.5));
-                crate::icons::paint(ui, crate::icons::tool_icon(info.icon), ir, colour);
+                paint_icon(ui, crate::icons::tool_icon(info.icon), ir, colour);
                 let painter = ui.painter_at(c);
                 // "Ellipse Tool" is "Ellipse" under its icon (the English names' suffix).
                 let label = tl!(info.label).to_string();
@@ -612,7 +633,7 @@ fn tools_sheet(app: &mut VectorcraftApp, ui: &mut Ui, group: usize, lk: &Look) {
     }
     if let Some(tool) = chosen {
         app.select_tool(tool);
-        crate::toolbar::remember(app, tool);
+        remember(app, tool);
         app.mobile.sheet = None;
     }
 }
@@ -624,11 +645,8 @@ fn page_switch(app: &mut VectorcraftApp, ui: &mut Ui, rect: Rect, page: Page, lk
     let labels: Vec<String> = Page::ALL.iter().map(|p| tl!(p.label()).to_string()).collect();
     let glyphs: Vec<_> = Page::ALL.iter().map(|p| page_glyph(*p)).collect();
     let narrow = rect.width() < lk.m.target * 9.0;
-    let segments: Vec<Segment<'_>> = labels
-        .iter()
-        .zip(&glyphs)
-        .map(|(l, g)| Segment { face: if narrow { Face::glyph(g) } else { Face::label(l) }, enabled: true })
-        .collect();
+    let segments: Vec<Segment<'_>> =
+        labels.iter().zip(&glyphs).map(|(l, g)| Segment { face: if narrow { Face::glyph(g) } else { Face::label(l) }, enabled: true }).collect();
     let selected = Page::ALL.iter().position(|p| *p == page);
     let _ = app;
     metal::segmented(ui, rect, egui::Id::unique("mobile-pages"), &segments, selected, &lk.skin, &lk.m).and_then(|i| Page::ALL.get(i).copied())
@@ -638,23 +656,20 @@ fn page_switch(app: &mut VectorcraftApp, ui: &mut Ui, rect: Rect, page: Page, lk
 fn page_body(app: &mut VectorcraftApp, ui: &mut Ui, page: Page, lk: &Look) {
     // The desktop panels on their own background, for their colours to read.
     let back = ui.max_rect();
-    ui.painter().rect_filled(back, (lk.m.inset() * 1.5).round(), crate::theme::Tokens::get(ui.ctx()).panel);
+    ui.painter().rect_filled(back, (lk.m.inset() * 1.5).round(), ui.visuals().panel_fill);
     touch_spacing(ui, &lk.m);
-    let width = ui.available_width();
-    let tall = ui.available_height();
     match page {
-        Page::Layers => crate::dock::panel_body(app, ui, "layers", width, tall),
-        Page::Properties => crate::dock::panel_body(app, ui, "properties", width, tall),
+        Page::Layers => crate::dock::panel_body(app, ui, "layers"),
+        Page::Properties => crate::dock::panel_body(app, ui, "properties"),
         Page::Appearance | Page::Color => {
             egui::ScrollArea::vertical().id_salt(("mobile-page", page.label())).auto_shrink([false, false]).show(ui, |ui| {
-                let width = ui.available_width();
                 if page == Page::Appearance {
-                    crate::dock::panel_body(app, ui, "appearance", width, tall);
-                    crate::dock::panel_body(app, ui, "stroke", width, tall);
-                    crate::dock::panel_body(app, ui, "transparency", width, tall);
+                    crate::dock::panel_body(app, ui, "appearance");
+                    crate::dock::panel_body(app, ui, "stroke");
+                    crate::dock::panel_body(app, ui, "transparency");
                 } else {
-                    crate::dock::panel_body(app, ui, "color", width, tall);
-                    crate::dock::panel_body(app, ui, "swatches", width, tall);
+                    crate::dock::panel_body(app, ui, "color");
+                    crate::dock::panel_body(app, ui, "swatches");
                 }
             });
         }
@@ -679,7 +694,9 @@ fn bottom_sheet(app: &mut VectorcraftApp, ui: &mut Ui, rect: Rect, sheet: Sheet,
     let done_label = tl!("Done").to_string();
     let dw = metal::button_width(ui, &Face::label(&done_label), Shape2::Rounded, &lk.m);
     let done = Rect::from_min_size(pos2(head.right() - dw, head.top()), vec2(dw, t));
-    if metal::button(ui, done, egui::Id::unique("mobile-sheet-done"), &Face::label(&done_label), Shape2::Rounded, &lk.skin, &lk.m, false, true).clicked() {
+    if metal::button(ui, done, egui::Id::unique("mobile-sheet-done"), &Face::label(&done_label), Shape2::Rounded, &lk.skin, &lk.m, false, true)
+        .clicked()
+    {
         app.mobile.sheet = None;
         return;
     }
@@ -725,8 +742,7 @@ fn side_column(app: &mut VectorcraftApp, ui: &mut Ui, rect: Rect, page: Page, lk
 /// The document's canvas in `rect`, without rulers, scroll bars or document tabs, and the zoom
 /// buttons over its corner.
 fn canvas(app: &mut VectorcraftApp, ui: &mut Ui, rect: Rect, lk: &Look) {
-    let t = crate::theme::Tokens::get(ui.ctx());
-    ui.painter().rect_filled(rect, 0.0, t.pasteboard);
+    ui.painter().rect_filled(rect, 0.0, ui.visuals().extreme_bg_color);
     let mut child = panel_ui(ui, rect, "mobile-canvas");
     // The canvas without its desktop chrome (Full Screen Mode's), for this pass only: the saved
     // view settings stay as the desktop has them.
@@ -808,7 +824,13 @@ fn browser(app: &mut VectorcraftApp, ui: &mut Ui, rect: Rect, lk: &Look) {
         let heading = |ui: &mut Ui, label: &str| {
             ui.add_space(t * 0.4);
             let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), t * 0.7), Sense::hover());
-            ui.painter().text(pos2(x0 + 4.0, r.bottom() - 4.0), Align2::LEFT_BOTTOM, label, egui::FontId::proportional(lk.m.font() * 1.05), lk.skin.page_secondary);
+            ui.painter().text(
+                pos2(x0 + 4.0, r.bottom() - 4.0),
+                Align2::LEFT_BOTTOM,
+                label,
+                egui::FontId::proportional(lk.m.font() * 1.05),
+                lk.skin.page_secondary,
+            );
         };
         // The open documents, as cards.
         let docs: Vec<(usize, String, bool)> = app.session.documents().iter().enumerate().map(|(i, d)| (i, d.title(), d.is_dirty())).collect();
@@ -849,7 +871,13 @@ fn browser(app: &mut VectorcraftApp, ui: &mut Ui, rect: Rect, lk: &Look) {
                 }
                 let painter = ui.painter_at(c.shrink(4.0));
                 painter.text(pos2(c.left() + 12.0, c.center().y - 2.0), Align2::LEFT_BOTTOM, name, lk.m.label_font(), text);
-                painter.text(pos2(c.left() + 12.0, c.center().y + 2.0), Align2::LEFT_TOP, size, egui::FontId::proportional(lk.m.font() * 0.9), detail);
+                painter.text(
+                    pos2(c.left() + 12.0, c.center().y + 2.0),
+                    Align2::LEFT_TOP,
+                    size,
+                    egui::FontId::proportional(lk.m.font() * 0.9),
+                    detail,
+                );
                 if resp.clicked() {
                     match preset {
                         Some(p) => {
@@ -917,14 +945,28 @@ fn doc_card(ui: &Ui, rect: Rect, name: &str, dirty: bool, active: bool, pressed:
     painter.rect_filled(rect.translate(vec2(0.0, 2.0)), 6.0, Color32::from_black_alpha(50));
     let paper = Rect::from_min_max(rect.min, pos2(rect.right(), rect.bottom() - lk.m.target * 0.8));
     painter.rect_filled(paper, 6.0, Color32::WHITE);
-    painter.rect_stroke(paper, 6.0, egui::Stroke::new(if active { 3.0 } else { 1.0 }, if active { lk.skin.display_active } else { detail }), egui::StrokeKind::Inside);
+    painter.rect_stroke(
+        paper,
+        6.0,
+        egui::Stroke::new(if active { 3.0 } else { 1.0 }, if active { lk.skin.display_active } else { detail }),
+        egui::StrokeKind::Inside,
+    );
     glyph::document(painter, Rect::from_center_size(paper.center(), egui::Vec2::splat(paper.height() * 0.5)), Color32::from_gray(150));
     if pressed {
         painter.rect_filled(rect, 6.0, lk.skin.display_active.gamma_multiply(0.25));
     }
     let label = if dirty { format!("{name} •") } else { name.to_string() };
     let p = ui.painter_at(rect);
-    metal::engraved_fit(&p, pos2(rect.center().x, paper.bottom() + lk.m.target * 0.4), Align2::CENTER_CENTER, &label, lk.m.label_font(), text, Color32::TRANSPARENT, rect.width());
+    metal::engraved_fit(
+        &p,
+        pos2(rect.center().x, paper.bottom() + lk.m.target * 0.4),
+        Align2::CENTER_CENTER,
+        &label,
+        lk.m.label_font(),
+        text,
+        Color32::TRANSPARENT,
+        rect.width(),
+    );
 }
 
 #[cfg(test)]
@@ -959,5 +1001,19 @@ mod tests {
         assert_eq!(req.len(), 1);
         assert_eq!(req[0].items, vec!["Fit".to_string()]);
         assert!(mobile.pending.as_ref().is_some_and(|(id, _)| *id == req[0].id));
+    }
+}
+
+fn paint_icon(ui: &Ui, name: &'static str, rect: Rect, color: Color32) {
+    use craft::ui::{primitives::IconSpec, runtime::env::Env, style::DataColor};
+    let icon = IconSpec::svg(craft::behavior::IconId::new(name)).data_color(DataColor::new(color));
+    craft::ui::primitives::paint_icon(ui.painter(), &Env::of(ui).tokens, craft::i18n::Direction::Ltr, rect, &icon);
+}
+
+fn remember(app: &mut VectorcraftApp, id: &str) {
+    for (_, slots) in crate::toolbar::slots(app) {
+        if slots.contains(&id) {
+            app.ui.tools_last_used.set(crate::toolbar::slot_id(slots[0]), id.into());
+        }
     }
 }

@@ -17,15 +17,16 @@
 
 use std::collections::BTreeMap;
 
+use craft_geom::{Affine, Point, Rect, Vec2};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use vectorcraft_doc::{Document, Node, NodeId, NodeKind, PerspectiveAttachment};
-use vectorcraft_geom::{Affine, Point, Rect, Vec2};
 
 use crate::bbox::{Handle as BoxHandle, scale_for_drag};
 use crate::{Action, Cursor, Mods, Overlay, PointerEvent, PointerKind, Tool, ToolContext, ToolKey};
 
 pub mod define;
+pub mod infer;
 pub mod view;
 pub mod widget;
 pub use define::{GridDefinition, Rgb, Station};
@@ -85,7 +86,7 @@ pub fn constrain_move_delta(delta: Vec2) -> (Vec2, Vec2) {
 /// Plane Switching widget: (plane, face quad) list and the "no plane" circle (centre, radius).
 pub type WidgetGeom = (Vec<(Plane, [Point; 4])>, (Point, f64));
 
-pub use vectorcraft_geom::Homography;
+pub use craft_geom::Homography;
 
 mod tools;
 
@@ -183,6 +184,11 @@ pub struct PerspectiveGrid {
     /// Horizontal extent of the right plane (points, plane units); None: `extent`, as the left.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub extent_right: Option<f64>,
+    /// Automatic Plane Positioning: the point (x, y and z in the grid's frame, points, as
+    /// [`Axis`] names them) the active plane passes through for now, while the other planes hide
+    /// ([`infer`]). View state.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inferred: Option<[f64; 3]>,
 }
 
 impl PerspectiveGrid {
@@ -224,11 +230,18 @@ impl PerspectiveGrid {
             snap: true,
             rulers: false,
             extent_right: None,
+            inferred: None,
         }
     }
 
-    /// Where `plane` is along its normal (points; 0: its place in the grid's definition).
+    /// Where `plane` is along its normal (points; 0: its place in the grid's definition): for the
+    /// active plane held by Automatic Plane Positioning, where that holds it.
     pub fn offset(&self, plane: Plane) -> f64 {
+        self.inferred_offset(plane).unwrap_or_else(|| self.placed_offset(plane))
+    }
+
+    /// Where `plane` was moved along its normal, Automatic Plane Positioning aside.
+    pub fn placed_offset(&self, plane: Plane) -> f64 {
         match plane {
             Plane::Left => self.left_offset,
             Plane::Right => self.right_offset,
@@ -325,7 +338,8 @@ impl PerspectiveGrid {
         let mut v = serde_json::to_value(self).map_err(|e| e.to_string())?;
         if let (Some(o), Some(p)) = (v.as_object_mut(), patch.as_object()) {
             for (k, val) in p {
-                if k == "ids" || k == "attached" {
+                // Automatic Plane Positioning's point is `perspective.plane.infer`'s to set.
+                if k == "ids" || k == "attached" || k == "inferred" {
                     continue;
                 }
                 o.insert(k.clone(), val.clone());
@@ -333,6 +347,7 @@ impl PerspectiveGrid {
         }
         let mut g: Self = serde_json::from_value(v).map_err(|e| e.to_string())?;
         g.reconcile(self, patch);
+        g.keep_positioning_valid();
         g.validate()?;
         Ok(g)
     }
@@ -354,7 +369,7 @@ impl PerspectiveGrid {
             self.extent,
             self.height,
         ];
-        if nums.iter().any(|v| !v.is_finite() || v.abs() > 4.0e6) {
+        if nums.iter().chain(self.inferred.iter().flatten()).any(|v| !v.is_finite() || v.abs() > 4.0e6) {
             return Err("grid values must be finite".into());
         }
         if self.distance <= 0.0 || self.cell <= 0.0 || self.extent <= 0.0 || self.height <= 0.0 {
@@ -363,9 +378,11 @@ impl PerspectiveGrid {
         if (self.origin[1] - self.horizon).abs() < 1e-6 {
             return Err("ground level must differ from the horizon".into());
         }
-        // A moved plane stays in front of the viewer.
-        let behind = |p: Plane| self.axes(p).is_some_and(|[.., n]| 1.0 + self.offset(p) * self.axis_col(n)[2] <= 1e-9);
-        if Plane::ALL.iter().any(|p| !self.offset(*p).is_finite() || self.offset(*p).abs() > MAX_DEPTH || behind(*p)) {
+        // A moved plane stays in front of the viewer, both where Automatic Plane Positioning holds
+        // it and in its own place, which it goes back to.
+        let behind = |p: Plane, d: f64| self.axes(p).is_some_and(|[.., n]| 1.0 + d * self.axis_col(n)[2] <= 1e-9);
+        let bad = |p: Plane, d: f64| !d.is_finite() || d.abs() > MAX_DEPTH || behind(p, d);
+        if Plane::ALL.iter().any(|p| bad(*p, self.offset(*p)) || bad(*p, self.placed_offset(*p))) {
             return Err("a plane is moved too far (behind the viewer)".into());
         }
         self.validate_definition()
@@ -532,6 +549,36 @@ impl PerspectiveGrid {
         h.checked_then_after(&Homography::from_affine(m))
     }
 
+    /// The map that puts existing flat art with bounds `b` onto `plane` keeping its proportions
+    /// (Attach to Active Plane): `b`'s top-left corner stays where it is, and the art lies along the
+    /// plane's axes with one scale for both, each axis turned so that right and down on the page
+    /// stay right and down at that corner. The scale is the plane-space length of `b`'s longer side
+    /// measured between its top-left and bottom-right corners, over that side's length on the page;
+    /// a collapsed extent uses the other axis, and a box with no size keeps plane units. `None`
+    /// when the plane cannot hold `b`: beyond the
+    /// horizon, or a scale that is not finite or not above 1e-12.
+    pub fn keep_shape_homography(&self, plane: Plane, b: Rect) -> Option<Homography> {
+        let h = self.homography(plane)?;
+        let hi = h.inverse()?;
+        let tl = Point::new(b.x0, b.y0);
+        let a = hi.apply(tl)?;
+        let c = hi.apply(Point::new(b.x1, b.y1))?;
+        let sx = if h.apply(a + Vec2::new(1.0, 0.0))?.x < tl.x { -1.0 } else { 1.0 };
+        let sy = if h.apply(a + Vec2::new(0.0, 1.0))?.y < tl.y { -1.0 } else { 1.0 };
+        let (w, ht) = (b.width().abs(), b.height().abs());
+        let scale = |span: f64, length: f64| (length > 0.0).then(|| span.abs() / length).filter(|k| k.is_finite() && *k > 1e-12);
+        let (u, v) = (scale(c.x - a.x, w), scale(c.y - a.y, ht));
+        let k = if w == 0.0 && ht == 0.0 {
+            1.0
+        } else if w >= ht {
+            u.or(v)?
+        } else {
+            v.or(u)?
+        };
+        let m = Affine::new([sx * k, 0.0, 0.0, sy * k, a.x - sx * k * b.x0, a.y - sy * k * b.y0]);
+        h.checked_then_after(&Homography::from_affine(m))
+    }
+
     /// The map that puts flat art drawn at `at` onto `plane` keeping its sizes in plane units (a
     /// click-to-size shape dialog's shape): `at` stays where it is, and right and down on the page
     /// go the ways the plane's axes run on the page there.
@@ -563,10 +610,31 @@ impl PerspectiveGrid {
         let Some(h) = self.homography(plane) else { return vec![] };
         let d = self.domain(plane);
         let mut out = vec![];
+        let (w, h_len) = (d.width(), d.height());
+        let Some(((su, nu), (sv, nv))) = self.line_steps(plane) else { return out };
+        for i in 0..=nu {
+            let u = i as f64 * su;
+            if let (Some(a), Some(b)) = (h.apply(Point::new(u, 0.0)), h.apply(Point::new(u, h_len))) {
+                out.push((a, b));
+            }
+        }
+        for i in 0..=nv {
+            let v = i as f64 * sv;
+            if let (Some(a), Some(b)) = (h.apply(Point::new(0.0, v)), h.apply(Point::new(w, v))) {
+                out.push((a, b));
+            }
+        }
+        out
+    }
+
+    /// How the gridlines of `plane` are spaced as drawn: (step, the number of the last line) along
+    /// its u and its v axis. `None` for a grid without lines.
+    pub(crate) fn line_steps(&self, plane: Plane) -> Option<((f64, usize), (f64, usize))> {
+        let d = self.domain(plane);
         // A stored grid is not checked: no spacing, or an extent that isn't a number, has no lines.
         let (w, h_len) = (d.width(), d.height());
         if !(self.cell.is_finite() && self.cell > 0.0 && w.is_finite() && h_len.is_finite()) {
-            return out;
+            return None;
         }
         let step = |len: f64| {
             let mut s = self.cell;
@@ -580,19 +648,7 @@ impl PerspectiveGrid {
         // tolerance can inflate the count when the whole domain is far smaller than it, so the
         // bound is capped on its own, before any loop runs.
         let count = |len: f64, s: f64| ((len + 1e-9) / s).floor().clamp(0.0, 120.0) as usize;
-        for i in 0..=count(w, su) {
-            let u = i as f64 * su;
-            if let (Some(a), Some(b)) = (h.apply(Point::new(u, 0.0)), h.apply(Point::new(u, h_len))) {
-                out.push((a, b));
-            }
-        }
-        for i in 0..=count(h_len, sv) {
-            let v = i as f64 * sv;
-            if let (Some(a), Some(b)) = (h.apply(Point::new(0.0, v)), h.apply(Point::new(w, v))) {
-                out.push((a, b));
-            }
-        }
-        out
+        Some(((su, count(w, su)), (sv, count(h_len, sv))))
     }
 
     /// Plane Switching widget geometry in the first artboard's top-left corner (headless): (plane,
@@ -601,20 +657,16 @@ impl PerspectiveGrid {
         self.widget_at(doc, tol, widget::WidgetPlace::default())
     }
 
-    /// Which widget control is at `p`.
-    pub fn widget_hit(&self, doc: &Document, tol: f64, p: Point) -> Option<Plane> {
-        let (faces, (c, r)) = self.widget(doc, tol);
-        if p.distance(c) <= r * 1.5 {
-            return Some(Plane::None);
-        }
-        faces.into_iter().find(|(_, q)| in_quad(q, p)).map(|(pl, _)| pl)
+    /// Which widget control is at `p` (headless placement, see [`Self::widget`]).
+    pub fn widget_hit(&self, doc: &Document, tol: f64, p: Point) -> Option<widget::WidgetHit> {
+        self.widget_hit_at(doc, tol, widget::WidgetPlace::default(), p)
     }
 
     /// The left, right and horizontal plane widgets: where each sits (on its plane: the middle of a
-    /// wall's ground edge, the middle of the horizontal plane).
+    /// wall's ground edge, the middle of the horizontal plane). A hidden plane has none.
     pub fn plane_widgets(&self) -> Vec<(Plane, Point)> {
         let e = self.extent / 2.0;
-        Plane::ALL
+        self.shown_planes()
             .into_iter()
             .filter_map(|pl| {
                 let q = if pl == Plane::Ground { Point::new(e, e) } else { Point::new(e, 0.0) };
@@ -750,11 +802,11 @@ fn mapped_bounds(n: &Node, hi: &Homography) -> Option<Rect> {
                     }
                 }
             }
-            acc = vectorcraft_geom::union_opt(acc, path.bounds());
+            acc = craft_geom::union_opt(acc, path.bounds());
         }
         NodeKind::Layer { .. } | NodeKind::Group { .. } | NodeKind::Compound { .. } | NodeKind::Blend { .. } => {}
         _ => match c.geometric_bounds().map(|b| hi.map_rect_bbox(b)) {
-            Some(Some(b)) => acc = vectorcraft_geom::union_opt(acc, Some(b)),
+            Some(Some(b)) => acc = craft_geom::union_opt(acc, Some(b)),
             Some(None) => ok = false,
             None => {}
         },
@@ -793,7 +845,7 @@ pub fn grid_overlays_in(doc: &Document, tol: f64, place: Option<widget::WidgetPl
         return vec![];
     }
     let mut out = vec![];
-    for pl in g.planes() {
+    for pl in g.shown_planes() {
         let (line, color) = (g.line_color(pl), g.plane_color(pl));
         for (a, b) in g.lines(pl) {
             out.push(Overlay::GridLine { a, b, color: line });
@@ -829,6 +881,20 @@ pub fn grid_overlays_in(doc: &Document, tol: f64, place: Option<widget::WidgetPl
         width: 1.5,
         dashed: false,
     });
+    // The Hide Grid button: an X in a square, unlike the dot's ring.
+    if let Some([a, b, c, d]) = g.hide_button_at(doc, tol, place) {
+        out.push(Overlay::Highlight { quad: [a, b, c, d], color: [0xff, 0xff, 0xff, 200] });
+        out.push(Overlay::Path { path: crate::xform::polygon(&[a, b, c, d], true), color: [0x40, 0x40, 0x40], width: 1.0, dashed: false });
+        let inset = |p: Point, q: Point| p.lerp(q, 0.25);
+        for (p, q) in [(a, c), (b, d)] {
+            out.push(Overlay::Path {
+                path: crate::xform::polygon(&[inset(p, q), inset(q, p)], false),
+                color: [0x20, 0x20, 0x20],
+                width: 1.5,
+                dashed: false,
+            });
+        }
+    }
     out.extend(plane_widget_overlays(&g, tol));
     out
 }
@@ -1047,6 +1113,68 @@ mod tests {
     }
 
     #[test]
+    fn keep_shape_homography_keeps_the_top_left_corner_and_one_scale() {
+        let g = grid(2);
+        for pl in [Plane::Left, Plane::Right, Plane::Ground] {
+            let d = g.domain(pl);
+            let tl = g.to_page(pl, Point::new(d.x0 + d.width() * 0.3, d.y0 + d.height() * 0.4)).unwrap();
+            let hi = g.homography(pl).unwrap().inverse().unwrap();
+            // Wide, tall, and a box with no size, which keeps plane units.
+            for (w, h) in [(200.0, 30.0), (30.0, 200.0), (0.0, 0.0)] {
+                let m = g.keep_shape_homography(pl, Rect::new(tl.x, tl.y, tl.x + w, tl.y + h)).unwrap();
+                assert!((m.apply(tl).unwrap() - tl).hypot() < 1e-6, "{pl:?} {w}×{h}: the corner stays");
+                let q = |v: Vec2| hi.apply(m.apply(tl + v).unwrap()).unwrap() - hi.apply(tl).unwrap();
+                let (right, down) = (q(Vec2::new(1.0, 0.0)), q(Vec2::new(0.0, 1.0)));
+                assert!(right.y.abs() < 1e-9 && down.x.abs() < 1e-9, "{pl:?} {w}×{h}: axis-aligned on the plane: {right:?} {down:?}");
+                assert!((right.x.abs() - down.y.abs()).abs() < 1e-9, "{pl:?} {w}×{h}: one scale: {right:?} {down:?}");
+                // The longer side spans on the plane what it spanned between the box's corners
+                // before; a box with no size keeps plane units.
+                let (a, c) = (hi.apply(tl).unwrap(), hi.apply(tl + Vec2::new(w, h)).unwrap());
+                if w == 0.0 {
+                    assert!((right.x.abs() - 1.0).abs() < 1e-9, "{pl:?}: plane units: {right:?}");
+                } else if w >= h {
+                    assert!((q(Vec2::new(w, 0.0)).x.abs() - (c.x - a.x).abs()).abs() < 1e-6, "{pl:?} {w}×{h}: width on the plane");
+                } else {
+                    assert!((q(Vec2::new(0.0, h)).y.abs() - (c.y - a.y).abs()).abs() < 1e-6, "{pl:?} {w}×{h}: height on the plane");
+                }
+                // Right and down on the page stay right and down at the corner.
+                assert!(m.apply(tl + Vec2::new(1.0, 0.0)).unwrap().x > tl.x, "{pl:?} {w}×{h}: right stays right");
+                assert!(m.apply(tl + Vec2::new(0.0, 1.0)).unwrap().y > tl.y, "{pl:?} {w}×{h}: down stays down");
+            }
+        }
+    }
+
+    #[test]
+    fn keep_shape_homography_uses_the_other_axis_when_the_longer_sides_extent_collapses() {
+        for wide in [false, true] {
+            let mut g = grid(if wide { 3 } else { 2 });
+            let vanishing = if wide {
+                g.vp_vertical = [-2000.0, -300.0];
+                Point::new(g.vp_vertical[0], g.vp_vertical[1])
+            } else {
+                g.horizon = -300.0;
+                Point::new(g.vp_left, g.horizon)
+            };
+            let toward_origin = Point::new(g.origin[0], g.origin[1]) - vanishing;
+            let (a, b) = if wide { (0.9, 0.98) } else { (0.6, 0.8) };
+            let bounds = Rect::from_points(vanishing + toward_origin * a, vanishing + toward_origin * b);
+            assert_eq!(bounds.width() >= bounds.height(), wide);
+            let hi = g.homography(Plane::Left).unwrap().inverse().unwrap();
+            let first = Point::new(bounds.x0, bounds.y0);
+            let last = Point::new(bounds.x1, bounds.y1);
+            let delta = hi.apply(last).unwrap() - hi.apply(first).unwrap();
+            assert!((if wide { delta.x } else { delta.y }).abs() < 1e-9);
+            let map = g.keep_shape_homography(Plane::Left, bounds).expect("a visible rectangle has a nonzero plane extent");
+            assert!(map.apply(first).unwrap().distance(first) < 1e-9);
+            let q = hi.apply(map.apply(first).unwrap()).unwrap();
+            let right = hi.apply(map.apply(first + Vec2::new(1.0, 0.0)).unwrap()).unwrap() - q;
+            let down = hi.apply(map.apply(first + Vec2::new(0.0, 1.0)).unwrap()).unwrap() - q;
+            assert!(right.x.abs() > 1e-12 && down.y.abs() > 1e-12);
+            assert!((right.x.abs() - down.y.abs()).abs() < 1e-9);
+        }
+    }
+
+    #[test]
     fn move_map_slides_within_the_plane() {
         let g = grid(2);
         let from = g.to_page(Plane::Left, Point::new(50.0, 50.0)).unwrap();
@@ -1100,6 +1228,127 @@ mod tests {
         assert_eq!(v["vpLeft"], json!(g.vp_left - 40.0));
         assert_eq!(v["horizon"], json!(g.horizon + 10.0));
         assert!(!grid_overlays(&d, 1.0).is_empty());
+    }
+
+    #[test]
+    fn the_hide_grid_button_hides_the_grid_and_the_dot_only_clears_the_plane() {
+        let mut d = Document::new(800.0, 600.0);
+        grid(2).store(&mut d);
+        let (s, p) = (Selection::default(), paint());
+        let g = PerspectiveGrid::effective(&d);
+        assert!(g.visible);
+        let centre = |q: &[Point; 4]| Point::new(q.iter().map(|p| p.x).sum::<f64>() / 4.0, q.iter().map(|p| p.y).sum::<f64>() / 4.0);
+        let hide = vec![Action::Exec("perspective.grid.show".into(), json!({"visible": false}))];
+        let clear = vec![Action::Exec("perspective.plane.set".into(), json!({"plane": "none"}))];
+        for zoom in [0.5, 1.0, 4.0] {
+            let screen = crate::ScreenFrame {
+                origin: Point::new(-120.0, 35.0),
+                right: Vec2::new(1.0 / zoom, 0.0),
+                down: Vec2::new(0.0, 1.0 / zoom),
+                size: (900.0, 640.0),
+                bars: (18.0, 18.0),
+            };
+            for corner in widget::WidgetCorner::ALL {
+                let mut c = cx(&d, &s, &p);
+                c.zoom = zoom;
+                c.screen = Some(screen);
+                c.plane_widget = Some(corner);
+                let place = widget::WidgetPlace { screen: Some(&screen), corner };
+                let x = centre(&g.hide_button_at(&d, c.tol(1.0), place).unwrap());
+                let (faces, (dot, dot_r)) = g.widget_at(&d, c.tol(1.0), place);
+                // The button is clear of the cube's faces and the dot.
+                assert!(faces.iter().all(|(_, q)| !in_quad(q, x)), "{zoom} {corner:?}");
+                assert!(x.distance(dot) > 20.0 / zoom, "{zoom} {corner:?}");
+                let what = format!("{zoom} {corner:?}");
+                // Its click area is 24 screen pixels across, inside the window clear of the scroll
+                // bars, and touches neither
+                // a face nor the dot's click area; a click near its edge, outside the drawn square,
+                // still hides.
+                let hit = g.hide_button_hit_at(&d, c.tol(1.0), place).unwrap();
+                assert!((hit[0].distance(hit[1]) * zoom - 24.0).abs() < 1e-6, "{what}");
+                let near = hit.map(|q| q.lerp(x, 1.0 / 24.0));
+                for q in near {
+                    assert!(faces.iter().all(|(_, f)| !in_quad(f, q)), "{what}");
+                    assert!(q.distance(dot) > dot_r * 1.5, "{what}");
+                    let s = Point::new((q.x - screen.origin.x) * zoom, (q.y - screen.origin.y) * zoom);
+                    let (w, h) = screen.clear_size();
+                    assert!(s.x > 0.0 && s.y > 0.0 && s.x < w && s.y < h, "{what}: {s:?}");
+                    assert_eq!(PerspectiveGridTool::default().pointer(&c, &PointerEvent::new(PointerKind::Down, q.x, q.y)), hide, "{what}");
+                }
+                assert_eq!(PerspectiveGridTool::default().pointer(&c, &PointerEvent::new(PointerKind::Down, x.x, x.y)), hide, "{what}");
+                assert_eq!(PerspectiveSelectionTool::default().pointer(&c, &PointerEvent::new(PointerKind::Down, x.x, x.y)), hide, "{what}");
+                assert_eq!(PerspectiveGridTool::default().pointer(&c, &PointerEvent::new(PointerKind::Down, dot.x, dot.y)), clear, "{what}");
+                assert_eq!(PerspectiveSelectionTool::default().pointer(&c, &PointerEvent::new(PointerKind::Down, dot.x, dot.y)), clear, "{what}");
+            }
+        }
+        // On a hidden grid, the Perspective Grid tool's press there shows the grid again.
+        let mut hidden = d.clone();
+        let mut h = g.clone();
+        h.visible = false;
+        h.store(&mut hidden);
+        let c = cx(&hidden, &s, &p);
+        let x = centre(&h.hide_button_at(&hidden, c.tol(1.0), widget::WidgetPlace::default()).unwrap());
+        let acts = PerspectiveGridTool::default().pointer(&c, &PointerEvent::new(PointerKind::Down, x.x, x.y));
+        assert_eq!(acts.first(), Some(&Action::Exec("perspective.grid.show".into(), json!({"visible": true}))), "{acts:?}");
+        assert!(!acts.contains(&hide[0]), "{acts:?}");
+    }
+
+    #[test]
+    fn the_hide_grid_button_needs_room_in_the_window() {
+        let mut d = Document::new(800.0, 600.0);
+        grid(2).store(&mut d);
+        let (s, p) = (Selection::default(), paint());
+        let g = PerspectiveGrid::effective(&d);
+        let hide = Action::Exec("perspective.grid.show".into(), json!({"visible": false}));
+        // A window too narrow for the button's click area has no button: nothing draws it and a
+        // press where part of it would be does not hide the grid.
+        let narrow = crate::ScreenFrame {
+            origin: Point::new(0.0, 0.0),
+            right: Vec2::new(1.0, 0.0),
+            down: Vec2::new(0.0, 1.0),
+            size: (68.0, 640.0),
+            bars: (0.0, 0.0),
+        };
+        for corner in widget::WidgetCorner::ALL {
+            let mut c = cx(&d, &s, &p);
+            c.screen = Some(narrow);
+            c.plane_widget = Some(corner);
+            let place = widget::WidgetPlace { screen: Some(&narrow), corner };
+            assert_eq!(g.hide_button_at(&d, c.tol(1.0), place), None, "{corner:?}");
+            assert_eq!(g.hide_button_hit_at(&d, c.tol(1.0), place), None, "{corner:?}");
+            let y = if matches!(corner, widget::WidgetCorner::BottomLeft | widget::WidgetCorner::BottomRight) { 600.0 } else { 40.0 };
+            for x in [66.0, 67.0] {
+                let x = if matches!(corner, widget::WidgetCorner::TopRight | widget::WidgetCorner::BottomRight) { 68.0 - x } else { x };
+                let acts = PerspectiveGridTool::default().pointer(&c, &PointerEvent::new(PointerKind::Down, x, y));
+                assert!(!acts.contains(&hide), "{corner:?} {x}: {acts:?}");
+            }
+            let overlays = grid_overlays_in(&d, c.tol(1.0), Some(place));
+            assert!(!overlays.iter().any(|o| matches!(o, Overlay::Highlight { color: [0xff, 0xff, 0xff, 200], .. })), "{corner:?}");
+        }
+        // On the left the click area reaches 88 pixels: an 89-pixel window holds it, an 87-pixel
+        // one doesn't, and neither does a 100-pixel one whose vertical scroll bar takes 13.
+        let fits = crate::ScreenFrame { size: (89.0, 640.0), ..narrow };
+        let short = crate::ScreenFrame { size: (100.0, 640.0), bars: (13.0, 0.0), ..narrow };
+        let shorter = crate::ScreenFrame { size: (87.0, 640.0), ..narrow };
+        assert_eq!(g.hide_button_hit_at(&d, 1.0, widget::WidgetPlace { screen: Some(&shorter), corner: widget::WidgetCorner::TopLeft }), None);
+        for corner in [widget::WidgetCorner::TopLeft, widget::WidgetCorner::BottomLeft] {
+            assert!(g.hide_button_hit_at(&d, 1.0, widget::WidgetPlace { screen: Some(&fits), corner }).is_some(), "{corner:?}");
+            assert_eq!(g.hide_button_hit_at(&d, 1.0, widget::WidgetPlace { screen: Some(&short), corner }), None, "{corner:?}");
+        }
+        // In the bottom-right corner the widget and its button sit inside the scroll bars.
+        let wide = crate::ScreenFrame { size: (600.0, 400.0), ..narrow };
+        let barred = crate::ScreenFrame { bars: (13.0, 17.0), ..wide };
+        let at = |f: &crate::ScreenFrame| {
+            let place = widget::WidgetPlace { screen: Some(f), corner: widget::WidgetCorner::BottomRight };
+            (g.widget_at(&d, 1.0, place).1.0, g.hide_button_at(&d, 1.0, place).unwrap()[0])
+        };
+        let ((dot, x), (dot_b, x_b)) = (at(&wide), at(&barred));
+        assert!(dot_b.distance(Point::new(dot.x - 13.0, dot.y - 17.0)) < 1e-9, "{dot:?} {dot_b:?}");
+        assert!(x_b.distance(Point::new(x.x - 13.0, x.y - 17.0)) < 1e-9, "{x:?} {x_b:?}");
+        // Headless, nothing clips a press to the artboard, so a small one keeps the button.
+        let mut small = Document::new(80.0, 80.0);
+        grid(2).store(&mut small);
+        assert!(PerspectiveGrid::effective(&small).hide_button_hit_at(&small, 1.0, widget::WidgetPlace::default()).is_some());
     }
 
     #[test]
@@ -1231,7 +1480,7 @@ mod tests {
                 0,
                 vectorcraft_doc::Node::path(
                     id,
-                    vectorcraft_geom::shapes::rectangle(Rect::new(from.x - 20.0, from.y - 20.0, from.x + 20.0, from.y + 20.0)),
+                    craft_geom::shapes::rectangle(Rect::new(from.x - 20.0, from.y - 20.0, from.x + 20.0, from.y + 20.0)),
                     vectorcraft_doc::Appearance::default_art(),
                 ),
             )

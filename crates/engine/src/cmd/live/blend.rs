@@ -1,5 +1,7 @@
 use std::collections::BTreeSet;
 
+use vectorcraft_doc::live::{BlendPairMatches, BlendSpineMode};
+
 use super::common::{
     DEFAULT_DISTANCE, DEFAULT_STEPS, ease_param, fix_ids, ids_json, is_blend, orientation_param, percent_param, roots_param, selected_of,
     spacing_param, starts_param, wrap,
@@ -7,7 +9,7 @@ use super::common::{
 use super::mesh::index_param;
 use super::{
     Affine, Anchor, Appearance, Arc, Beside, BlendDefaults, BlendOrientation, BlendSpacing, BlendSpec, Document, EngineError, Node, NodeId, NodeKind,
-    Paint, PathData, Point, Result, Session, Spine, Value, Vec2, bad, f64_req, id_param, json, live, number_or, ok, str_param, switch_or,
+    Paint, PathData, Point, Result, Session, Spine, Value, Vec2, bad, f64_req, json, live, number_or, ok, str_param, switch_or,
 };
 
 /// The first blend among `roots`.
@@ -15,14 +17,16 @@ fn first_blend(d: &Document, roots: &[NodeId]) -> Option<Node> {
     roots.iter().filter_map(|r| d.node(*r)).find(|n| is_blend(n)).cloned()
 }
 
-/// Key objects of a blend made of `nodes` (paint order) and their start points: a blend among
-/// them gives its keys (with theirs), the other objects are keys themselves.
-fn merge_keys(nodes: Vec<Arc<Node>>, starts: &[(NodeId, u32)]) -> (Vec<Arc<Node>>, Vec<Option<u32>>) {
-    let (mut keys, mut st) = (vec![], vec![]);
+/// Key objects of a blend made of `nodes` (paint order), their start points and the matches of
+/// their closed contours: a blend among them gives its keys (with theirs, and the matches of its
+/// pairs of keys), the other objects are keys themselves.
+fn merge_keys(nodes: Vec<Arc<Node>>, starts: &[(NodeId, u32)]) -> (Vec<Arc<Node>>, Vec<Option<u32>>, Vec<BlendPairMatches>) {
+    let (mut keys, mut st, mut matches) = (vec![], vec![], vec![]);
     for n in nodes {
         match &n.kind {
             NodeKind::Blend { children, spec } => {
                 st.extend((0..children.len()).map(|i| spec.starts.get(i).copied().flatten()));
+                matches.extend(vectorcraft_doc::blend::blend_matches(children, spec));
                 keys.extend(children.iter().cloned());
             }
             _ => {
@@ -34,7 +38,7 @@ fn merge_keys(nodes: Vec<Arc<Node>>, starts: &[(NodeId, u32)]) -> (Vec<Arc<Node>
     if st.iter().all(Option::is_none) {
         st.clear();
     }
-    (keys, st)
+    (keys, st, matches)
 }
 
 /// The spine of a blend of `keys` made by giving blend `old` (spec `old_spec`) more keys: its
@@ -47,7 +51,7 @@ fn extend_spine(spec: &mut BlendSpec, old: &[Arc<Node>], old_spec: &BlendSpec, k
     let Some((mut path, anchors)) = live::pin_spine(old, old_spec) else { return };
     let Some(first) = old.first().and_then(|f| keys.iter().position(|k| k.id == f.id)) else { return };
     let Some(sp) = path.subpaths.first_mut().filter(|sp| !sp.closed) else { return };
-    let center = |k: &Arc<Node>| vectorcraft_geom::Anchor::corner(k.geometric_bounds().map(|b| b.center()).unwrap_or_default());
+    let center = |k: &Arc<Node>| craft_geom::Anchor::corner(k.geometric_bounds().map(|b| b.center()).unwrap_or_default());
     let before: Vec<_> = keys.iter().take(first).map(center).collect();
     let after: Vec<_> = keys.iter().skip(first + old.len()).map(center).collect();
     let shift = before.len();
@@ -61,6 +65,19 @@ fn extend_spine(spec: &mut BlendSpec, old: &[Arc<Node>], old_spec: &BlendSpec, k
     spec.spine = Some(path);
 }
 
+/// Does `p` set easing (`easingType` or `ramp`)? Easing needs a spine.
+fn gives_easing(p: &Value) -> bool {
+    ["easingType", "ramp"].iter().any(|key| p.get(*key).is_some_and(|v| !v.is_null()))
+}
+
+/// The Create Spine mode `p` gives as `key`, or `current` when it is omitted or null.
+fn spine_mode_param(p: &Value, cmd: &str, key: &str, current: BlendSpineMode) -> Result<BlendSpineMode> {
+    match p.get(key).filter(|v| !v.is_null()) {
+        None => Ok(current),
+        Some(v) => v.as_str().and_then(BlendSpineMode::from_id).ok_or_else(|| bad(cmd, format!("`{key}` must be one of auto, always, never"))),
+    }
+}
+
 pub(super) fn blend_make(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "object.blend.make";
     let roots = roots_param(s, p)?;
@@ -68,22 +85,36 @@ pub(super) fn blend_make(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(C, "select at least two objects"));
     }
     let starts = starts_param(p, &roots)?;
-    let base = first_blend(&s.doc()?.doc, &roots);
+    let doc = &s.doc()?.doc;
+    // A start names one of the object's anchors, counted through its paths and subpaths.
+    if let Some((id, i)) = starts.iter().find(|(id, i)| doc.node(*id).is_some_and(|n| *i as usize >= vectorcraft_doc::blend::start_anchor_count(n))) {
+        return Err(bad(C, format!("start {i} is past the last anchor of object {}", id.0)));
+    }
+    if starts.iter().any(|(id, i)| doc.node(*id).is_some_and(|n| !vectorcraft_doc::blend::usable_start(n, *i as usize))) {
+        return Err(bad(C, "an open path start must be an endpoint"));
+    }
+    let base = first_blend(doc, &roots);
+    let defaults = s.prefs.blend_options.unwrap_or_default();
+    // Create Spine applies to a new blend; one taking more keys keeps whether it has a spine.
+    let create_spine = spine_mode_param(p, C, "createSpine", defaults.create_spine)?;
     let cur = match base.as_ref().map(|n| &n.kind) {
-        Some(NodeKind::Blend { spec, .. }) => BlendDefaults { spacing: spec.spacing, orientation: spec.orientation },
-        _ => s.prefs.blend_options.unwrap_or_default(),
+        Some(NodeKind::Blend { spec, .. }) => BlendDefaults { spacing: spec.spacing, orientation: spec.orientation, ..defaults },
+        _ => defaults,
     };
     let spacing = spacing_param(p, C, cur.spacing)?;
-    let orientation = orientation_param(p, cur.orientation);
-    let (ease0, color0) = match base.as_ref().map(|n| &n.kind) {
-        Some(NodeKind::Blend { spec, .. }) => (spec.ease, spec.color_shift),
-        _ => Default::default(),
+    let orientation = orientation_param(p, C, cur.orientation)?;
+    let (ease0, color0, no_spine) = match base.as_ref().map(|n| &n.kind) {
+        Some(NodeKind::Blend { spec, .. }) => (spec.ease, spec.color_shift, spec.no_spine),
+        _ => (Default::default(), 0.0, !create_spine.creates_spine()),
     };
+    if no_spine && gives_easing(p) {
+        return Err(bad(C, "the blend has no spine"));
+    }
     let ease = ease_param(p, C, ease0)?;
     let color_shift = percent_param(p, C, "colorShift", color0, -100.0)?;
     let id = s.edit("Make Blend", |d, sel| {
         wrap(d, sel, &roots, |id, nodes| {
-            let (children, starts) = merge_keys(nodes, &starts);
+            let (children, starts, matches) = merge_keys(nodes, &starts);
             // A blend taking more keys keeps its name, transparency and spine; a new one is a
             // knockout group, so translucent steps don't show through each other.
             let mut n = base.unwrap_or_else(|| {
@@ -91,10 +122,12 @@ pub(super) fn blend_make(s: &mut Session, p: &Value) -> Result<Value> {
                 n.knockout = vectorcraft_doc::Knockout::On;
                 n
             });
-            let mut spec = BlendSpec { spacing, orientation, ease, color_shift, starts, ..Default::default() };
+            // Pairs of keys that were neighbors in a blend taken in keep their matches.
+            let mut spec = BlendSpec { spacing, orientation, ease, color_shift, starts, no_spine, matches, ..Default::default() };
             if let NodeKind::Blend { children: old, spec: old_spec } = &n.kind {
                 extend_spine(&mut spec, old, old_spec, &children);
             }
+            spec.matches = vectorcraft_doc::blend::blend_matches(&children, &spec);
             n.id = id;
             n.kind = NodeKind::Blend { children, spec: Box::new(spec) };
             n
@@ -158,9 +191,9 @@ fn edit_spine<T>(
     p: &Value,
     cmd: &str,
     label: &str,
-    f: impl FnOnce(&mut vectorcraft_geom::SubPath, &mut Vec<usize>, &mut [Arc<Node>]) -> Result<T>,
+    f: impl FnOnce(&mut craft_geom::SubPath, &mut Vec<usize>, &mut [Arc<Node>]) -> Result<T>,
 ) -> Result<T> {
-    let id = match id_param(p, "id") {
+    let id = match crate::cmd::object_param(p, "id", cmd)? {
         Some(id) => id,
         None => *selected_of(s, is_blend).first().ok_or_else(|| bad(cmd, "select a blend or give `id`"))?,
     };
@@ -193,6 +226,25 @@ fn spine_points_param(p: &Value, cmd: &str) -> Result<Vec<usize>> {
     list.iter().map(|i| i.as_u64().and_then(|i| usize::try_from(i).ok()).ok_or_else(wrong)).collect()
 }
 
+/// Whether linking handle `out` of spine point `index` at `q` would leave the blend's spine as it
+/// is (false when the blend or the point is not there, for the edit to report it).
+fn spine_link_unchanged(s: &Session, p: &Value, cmd: &str, index: usize, out: bool, q: Point) -> Result<bool> {
+    let id = match crate::cmd::object_param(p, "id", cmd)? {
+        Some(id) => Some(id),
+        None => selected_of(s, is_blend).first().copied(),
+    };
+    let d = &s.doc()?.doc;
+    let Some(NodeKind::Blend { children, spec }) = id.and_then(|id| d.node(id)).map(|n| &n.kind) else { return Ok(false) };
+    let Some((path, _)) = live::pin_spine(children, spec) else { return Ok(false) };
+    Ok(path.subpaths.first().is_some_and(|sp| {
+        sp.anchors.get(index).is_some_and(|a| {
+            let mut linked = *a;
+            linked.link_handle(out, q, sp.has_segment(index, !out));
+            linked == *a
+        })
+    }))
+}
+
 pub(super) fn spine_move_anchor(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "object.blend.spine.moveAnchor";
     let index = index_param(p, "anchor", C)?;
@@ -204,15 +256,49 @@ pub(super) fn spine_move_anchor(s: &mut Session, p: &Value) -> Result<Value> {
         Some(_) => return Err(bad(C, "handle must be in or out")),
     };
     let independent = switch_or(p, "independent", false, C)?;
+    let symmetric = switch_or(p, "symmetric", false, C)?;
+    let link = switch_or(p, "link", false, C)?;
     let with = spine_points_param(p, C)?;
     // Any `with`, even an empty list, asks to move points, which a handle drag doesn't.
     if handle.is_some() && p.get("with").is_some_and(|v| !v.is_null()) {
         return Err(bad(C, "`with` moves points, not a handle"));
     }
+    if symmetric && independent {
+        return Err(bad(C, "`independent` and `symmetric` cannot both be true"));
+    }
+    if symmetric && handle.is_none() {
+        return Err(bad(C, "`symmetric` places a handle: give `handle`"));
+    }
+    if link && symmetric {
+        return Err(bad(C, "`link` and `symmetric` cannot both be true"));
+    }
+    if link && independent {
+        return Err(bad(C, "`link` and `independent` cannot both be true"));
+    }
+    if link && handle.is_none() {
+        return Err(bad(C, "`link` places a handle: give `handle`"));
+    }
+    if link && let Some(out) = handle {
+        // A spine point the linked handles would leave as it is records no undo step.
+        if spine_link_unchanged(s, p, C, index, out, q)? {
+            return ok();
+        }
+    }
     edit_spine(s, p, C, "Reshape Spine", |sp, anchors, keys| {
+        let pull_out = handle.is_some_and(|out| sp.has_segment(index, !out));
+        // At an open end of the spine the handle moves as it would without `symmetric`.
+        let symmetric = symmetric && pull_out;
         let a = sp.anchors.get_mut(index).ok_or_else(|| bad(C, "no such spine point"))?;
         if let Some(out) = handle {
-            a.set_handle(out, q, independent);
+            if link {
+                a.link_handle(out, q, pull_out);
+            } else {
+                a.set_handle(out, q, independent);
+            }
+            if symmetric {
+                let opposite = a.p - (q - a.p);
+                if out { a.h_in = opposite } else { a.h_out = opposite }
+            }
             return Ok(());
         }
         let delta = q - a.p;
@@ -272,8 +358,15 @@ pub(super) fn spine_reshape_segment(s: &mut Session, p: &Value) -> Result<Value>
         return Err(bad(C, "t, dx and dy must be finite"));
     }
     let perpendicular = switch_or(p, "perpendicular", false, C)?;
+    let keep_angles = crate::cmd::path::keeps_handle_angles(s, p, C)?;
     edit_spine(s, p, C, "Reshape Spine", |sp, _, _| {
-        let bent = if perpendicular { sp.bend_segment_perpendicular(seg, t, dv) } else { sp.bend_segment(seg, t, dv) };
+        let bent = if perpendicular {
+            sp.bend_segment_perpendicular(seg, t, dv)
+        } else if keep_angles {
+            sp.bend_segment_keeping_angles(seg, t, dv)
+        } else {
+            sp.bend_segment(seg, t, dv)
+        };
         if bent { Ok(()) } else { Err(bad(C, "no such spine segment")) }
     })?;
     ok()
@@ -303,7 +396,11 @@ pub(super) fn spine_remove_anchor(s: &mut Session, p: &Value) -> Result<Value> {
         if anchors.contains(&index) {
             return Err(bad(C, "a key object sits on that point"));
         }
-        if sp.anchors.len() <= 2 {
+        // A closed spine pinned open keeps a copy of its first point at its end (#6809), so the
+        // points left must be two apart, not only two in number.
+        let mut rest = sp.anchors.iter().enumerate().filter(|(i, _)| *i != index).map(|(_, a)| a.p);
+        let first = rest.next();
+        if sp.anchors.len() <= 2 || first.is_none_or(|f| rest.all(|q| q.distance(f) < 0.01)) {
             return Err(bad(C, "a spine keeps at least two points"));
         }
         sp.anchors.remove(index);
@@ -328,6 +425,20 @@ fn edit_blends(s: &mut Session, label: &str, f: impl Fn(&mut Vec<Arc<Node>>, &mu
     ok()
 }
 
+impl Session {
+    /// Whether Blend Options would operate on selected artwork rather than new-blend defaults.
+    pub fn has_selected_blend(&self) -> bool {
+        super::common::any_selected_of(self, is_blend, |_| true)
+    }
+
+    /// The blends Blend Options edits, in ID order regardless of their selection order.
+    pub fn selected_blend_ids(&self) -> Vec<NodeId> {
+        let mut ids = selected_of(self, is_blend);
+        ids.sort_unstable();
+        ids
+    }
+}
+
 /// The first selected blend: its id, spec and key ids.
 fn selected_spec(s: &Session) -> Option<(NodeId, BlendSpec, Vec<NodeId>)> {
     let b = *selected_of(s, is_blend).first()?;
@@ -339,26 +450,183 @@ fn selected_spec(s: &Session) -> Option<(NodeId, BlendSpec, Vec<NodeId>)> {
 
 pub(super) fn blend_options(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "object.blend.options";
-    let Some((_, cur, _)) = selected_spec(s) else {
+    let id = crate::cmd::object_param(p, "id", C)?;
+    let defaults = switch_or(p, "defaults", false, C)?;
+    if defaults && id.is_some() {
+        return Err(bad(C, "`defaults` sets the options new blends start with and takes no `id`"));
+    }
+    let target = match id {
+        _ if defaults => None,
+        Some(id) => {
+            let doc = &s.doc()?.doc;
+            match doc.node(id).map(|n| &n.kind) {
+                Some(NodeKind::Blend { .. }) if !doc.is_editable(id) => return Err(bad(C, "the object is hidden or locked")),
+                Some(NodeKind::Blend { spec, children }) => Some((id, (**spec).clone(), children.iter().map(|c| c.id).collect())),
+                _ => return Err(bad(C, "not a blend")),
+            }
+        }
+        None => selected_spec(s),
+    };
+    let starts = key_starts_param(s, p, id)?;
+    // The key objects of the blend `starts` picks anchors on.
+    let keys: Vec<Arc<Node>> = match id.filter(|_| !starts.is_empty()).and_then(|id| s.doc().ok()?.doc.node(id)).map(|n| &n.kind) {
+        Some(NodeKind::Blend { children, .. }) => children.clone(),
+        _ => vec![],
+    };
+    let Some((_, cur, _)) = target else {
         if ["easingType", "ramp", "colorShift"].iter().any(|key| p.get(*key).is_some_and(|v| !v.is_null())) {
             return Err(bad(C, "select a blend to set easing or color shift"));
         }
         // Nothing to set them on: the options new blends start with (easing is per blend).
         let d = s.prefs.blend_options.unwrap_or_default();
         let spacing = spacing_param(p, C, d.spacing)?;
-        s.prefs.blend_options = Some(BlendDefaults { spacing, orientation: orientation_param(p, d.orientation) });
+        let orientation = orientation_param(p, C, d.orientation)?;
+        s.prefs.blend_options = Some(BlendDefaults { spacing, orientation, ..d });
         return Ok(json!({ "defaults": true }));
     };
+    let no_spine = if id.is_some() { cur.no_spine } else { any_without_spine(s) };
+    if gives_easing(p) && no_spine {
+        return Err(bad(C, "the blend has no spine"));
+    }
+    // Every value is checked before anything changes. Each blend then takes only the values that
+    // were given and keeps its own for the rest, so editing several blends does not copy the first
+    // one's options onto the others.
+    let given = |key: &str| p.get(key).is_some_and(|v| !v.is_null());
+    let has_count = given("value") || given("steps") || given("distance");
+    let has_spacing = given("spacing") || has_count || p.get("smooth").and_then(Value::as_bool) == Some(true);
     let spacing = spacing_param(p, C, cur.spacing)?;
-    let orientation = orientation_param(p, cur.orientation);
+    let orientation = orientation_param(p, C, cur.orientation)?;
     let ease = ease_param(p, C, cur.ease)?;
     let color_shift = percent_param(p, C, "colorShift", cur.color_shift, -100.0)?;
-    edit_blends(s, "Blend Options", |_, spec| {
-        spec.spacing = spacing;
-        spec.orientation = orientation;
-        spec.ease = ease;
-        spec.color_shift = color_shift;
-    })
+    let (has_orientation, has_kind, has_ramp, has_shift) = (given("orientation"), given("easingType"), given("ramp"), given("colorShift"));
+    let set = |spec: &mut BlendSpec| {
+        // A spacing mode without a count keeps the count of a blend already in that mode.
+        let same_mode = std::mem::discriminant(&spacing) == std::mem::discriminant(&spec.spacing);
+        if has_spacing && (has_count || !same_mode) {
+            spec.spacing = spacing;
+        }
+        if has_orientation {
+            spec.orientation = orientation;
+        }
+        if has_kind {
+            spec.ease.kind = ease.kind;
+        }
+        if has_ramp {
+            spec.ease.ramp = ease.ramp;
+        }
+        if has_shift {
+            spec.color_shift = color_shift;
+        }
+        let picked: Vec<(usize, u32)> =
+            starts.iter().enumerate().filter_map(|(i, a)| a.filter(|&a| spec.start(i) != Some(a as usize)).map(|a| (i, a))).collect();
+        if picked.is_empty() {
+            return;
+        }
+        // The pairs on either side of a key with a new start match their contours anew; the
+        // others keep their matches.
+        let mut matches = vectorcraft_doc::blend::blend_matches(&keys, spec);
+        for &(i, a) in &picked {
+            spec.starts.resize(spec.starts.len().max(i + 1), None);
+            spec.starts[i] = Some(a);
+            for pair in [i.checked_sub(1), Some(i)].into_iter().flatten() {
+                if let Some(m) = matches.get_mut(pair) {
+                    m.contours.clear();
+                }
+            }
+        }
+        spec.matches = matches;
+        spec.matches = vectorcraft_doc::blend::blend_matches(&keys, spec);
+    };
+    let targets = match id {
+        Some(id) => vec![id],
+        None => selected_of(s, is_blend),
+    };
+    let doc = &s.doc()?.doc;
+    let changes = |b: &NodeId| match doc.node(*b).map(|n| &n.kind) {
+        Some(NodeKind::Blend { spec, .. }) => {
+            let mut next = (**spec).clone();
+            set(&mut next);
+            next != **spec
+        }
+        _ => false,
+    };
+    if !targets.iter().any(changes) {
+        return ok();
+    }
+    match id {
+        Some(id) => {
+            s.edit("Blend Options", |d, _| {
+                if let Some(NodeKind::Blend { spec, .. }) = d.node_mut(id).map(|n| &mut n.kind) {
+                    set(spec);
+                }
+                Ok(())
+            })?;
+            ok()
+        }
+        None => edit_blends(s, "Blend Options", |_, spec| set(spec)),
+    }
+}
+
+/// `object.blend.options`'s `starts`: per key object of the blend `id`, the anchor the blend
+/// starts from on it (counted as `object.blend.make`'s `starts` counts), or null to keep its own.
+fn key_starts_param(s: &Session, p: &Value, id: Option<NodeId>) -> Result<Vec<Option<u32>>> {
+    const C: &str = "object.blend.options";
+    let Some(v) = p.get("starts") else { return Ok(vec![]) };
+    let Some(id) = id else { return Err(bad(C, "`starts` needs the blend's `id`")) };
+    let list = v.as_array().ok_or_else(|| bad(C, "`starts` must be an array of anchor indices (or nulls)"))?;
+    let Some(NodeKind::Blend { children, .. }) = s.doc()?.doc.node(id).map(|n| &n.kind) else { return Err(bad(C, "not a blend")) };
+    if list.len() > children.len() {
+        return Err(bad(C, format!("`starts` has {} entries and the blend has {} key objects", list.len(), children.len())));
+    }
+    list.iter()
+        .zip(children)
+        .map(|(a, key)| {
+            if a.is_null() {
+                return Ok(None);
+            }
+            let i = a.as_u64().and_then(|i| u32::try_from(i).ok()).ok_or_else(|| bad(C, "a start must be an anchor index ≥ 0 or null"))?;
+            if i as usize >= vectorcraft_doc::blend::start_anchor_count(key) {
+                return Err(bad(C, format!("start {i} is past the last anchor of object {}", key.id.0)));
+            }
+            if !vectorcraft_doc::blend::usable_start(key, i as usize) {
+                return Err(bad(C, "an open path start must be an endpoint"));
+            }
+            Ok(Some(i))
+        })
+        .collect()
+}
+
+pub(super) fn blend_set_easing(s: &mut Session, p: &Value) -> Result<Value> {
+    const C: &str = "object.blend.setEasing";
+    let id = match crate::cmd::object_param(p, "id", C)? {
+        Some(id) => id,
+        None => *selected_of(s, is_blend).first().ok_or_else(|| bad(C, "select a blend or give `id`"))?,
+    };
+    let doc = &s.doc()?.doc;
+    let Some(NodeKind::Blend { children, spec }) = doc.node(id).map(|n| &n.kind) else { return Err(bad(C, "not a blend")) };
+    if !doc.is_editable(id) {
+        return Err(bad(C, "the object is hidden or locked"));
+    }
+    let ease = ease_param(p, C, spec.ease)?;
+    let color_shift = percent_param(p, C, "colorShift", spec.color_shift, -100.0)?;
+    // Easing moves the steps along a spine, so it needs one with a length to run along.
+    let easing = ["easingType", "ramp"].iter().any(|key| p.get(*key).is_some_and(|v| !v.is_null()));
+    let spined = spec.eases_along_spine()
+        && live::blend_spine(children, spec).and_then(|(path, _)| Spine::new(&path)).is_some_and(|sp| sp.length().is_finite() && sp.length() > 0.0);
+    if easing && !spined {
+        return Err(bad(C, "the blend has no spine"));
+    }
+    let changed = ease != spec.ease || color_shift != spec.color_shift;
+    if changed {
+        s.edit("Blend Options", |d, _| {
+            if let Some(NodeKind::Blend { spec, .. }) = d.node_mut(id).map(|n| &mut n.kind) {
+                spec.ease = ease;
+                spec.color_shift = color_shift;
+            }
+            Ok(())
+        })?;
+    }
+    Ok(json!({ "id": id.0, "easingType": ease.kind.id(), "ramp": ease.ramp * 100.0, "colorShift": color_shift, "changed": changed }))
 }
 
 /// Spacing and orientation as `object.blend.options` takes them; the step count and distance
@@ -384,6 +652,7 @@ pub(super) fn blend_info(s: &mut Session, _: &Value) -> Result<Value> {
             v["colorShift"] = json!(spec.color_shift);
             v["starts"] = json!((0..keys.len()).map(|i| spec.start(i)).collect::<Vec<_>>());
             v["keys"] = json!(keys.iter().map(|k| k.0).collect::<Vec<_>>());
+            v["hasSpine"] = json!(!spec.no_spine);
             if let Some(NodeKind::Blend { children, .. }) = s.doc()?.doc.node(id).map(|n| &n.kind)
                 && let Some((path, anchors)) = live::blend_spine(children, &spec)
                 && let Some(sp) = path.subpaths.first()
@@ -403,6 +672,19 @@ pub(super) fn blend_info(s: &mut Session, _: &Value) -> Result<Value> {
     })
 }
 
+/// The Blend panel's Create Spine: with `mode`, sets whether new blends get a spine; without, reads
+/// it. A tool setting kept with the preferences, not an undo step; blends already made keep theirs.
+pub(super) fn blend_create_spine(s: &mut Session, p: &Value) -> Result<Value> {
+    const C: &str = "object.blend.createSpine";
+    let mut d = s.prefs.blend_options.unwrap_or_default();
+    let mode = spine_mode_param(p, C, "mode", d.create_spine)?;
+    if mode != d.create_spine {
+        d.create_spine = mode;
+        s.prefs.blend_options = Some(d);
+    }
+    Ok(json!({ "mode": mode.id() }))
+}
+
 pub(super) fn blend_expand(s: &mut Session, _: &Value) -> Result<Value> {
     let blends = selected_of(s, is_blend);
     let ids = s.edit("Expand Blend", |d, sel| {
@@ -420,30 +702,57 @@ pub(super) fn blend_expand(s: &mut Session, _: &Value) -> Result<Value> {
 /// opacity mask and appearance.
 fn expand_blend(d: &mut Document, id: NodeId) -> Result<()> {
     let Some(n) = d.node(id).filter(|n| is_blend(n)).cloned() else { return Ok(()) };
-    let mut g = n.clone();
-    g.kind = NodeKind::Group { children: vectorcraft_render::expand_live(&n).into_iter().map(Arc::new).collect(), clip: false };
+    let mut g = blend_group(n);
     fix_ids(d, &mut g);
     *d.node_mut(id).ok_or(EngineError::NoNode(id))? = g;
     Ok(())
 }
 
-/// Object › Expand: every blend in the subtrees of `roots` (outer ones first) becomes a group of
-/// its steps ([`expand_blend`]). Returns how many.
-pub(crate) fn expand_blends(d: &mut Document, roots: &[NodeId]) -> Result<usize> {
-    let mut blends = vec![];
-    for r in roots {
-        if let Some(n) = d.node(*r) {
-            n.walk(&mut |c| {
-                if is_blend(c) {
-                    blends.push(c.id);
-                }
-            });
+fn blend_group(mut n: Node) -> Node {
+    let children = vectorcraft_render::expand_live(&n).into_iter().map(Arc::new).collect();
+    n.kind = NodeKind::Group { children, clip: false };
+    n
+}
+
+/// Object › Expand evaluates each outer blend first, then the blends in the art it makes.
+/// All selected roots share the same generation budget.
+pub(crate) fn expand_blends(d: &mut Document, roots: &[NodeId]) -> Result<()> {
+    fn blend_roots(n: &Node, out: &mut Vec<NodeId>) {
+        if is_blend(n) {
+            out.push(n.id);
+        } else {
+            for child in n.children().into_iter().flatten() {
+                blend_roots(child, out);
+            }
         }
     }
-    for b in &blends {
-        expand_blend(d, *b)?;
+
+    let mut blends = vec![];
+    for n in roots.iter().filter_map(|id| d.node(*id)) {
+        blend_roots(n, &mut blends);
     }
-    Ok(blends.len())
+    live::with_generation_budget(live::MAX_GENERATED, || {
+        for id in blends {
+            let mut n = d.node(id).ok_or(EngineError::NoNode(id))?.clone();
+            expand_blend_tree(&mut n)?;
+            fix_ids(d, &mut n);
+            *d.node_mut(id).ok_or(EngineError::NoNode(id))? = n;
+        }
+        Ok(())
+    })
+}
+
+fn expand_blend_tree(n: &mut Node) -> Result<()> {
+    if is_blend(n) {
+        *n = blend_group(n.clone());
+        if !live::charge_generated(n.count_with_masks()) {
+            return Err(EngineError::Other("Expand: the blends would make too many objects".into()));
+        }
+    }
+    for child in n.children_mut().into_iter().flatten() {
+        expand_blend_tree(Arc::make_mut(child))?;
+    }
+    Ok(())
 }
 
 /// Move the keys onto their spine positions (so what's stored matches what's drawn): onto their
@@ -488,25 +797,36 @@ fn reverse_spine(spec: &mut BlendSpec) {
     }
 }
 
-pub(super) fn blend_replace_spine(s: &mut Session, _: &Value) -> Result<Value> {
+const REPLACE_SPINE_SELECTION: &str = "Replace Spine: select a blend and a path";
+
+/// The blend and separate selected path that Replace Spine will use.
+fn replace_spine_targets(s: &Session) -> Option<(NodeId, NodeId)> {
     let blends = selected_of(s, is_blend);
-    let st = s.doc()?;
-    let path = st
-        .selection
-        .objects
-        .iter()
-        .copied()
-        .find(|id| {
-            !blends.contains(id)
-                && st.doc.node(*id).is_some_and(|n| n.path_data().is_some())
-                && !blends.iter().any(|b| st.doc.ancestry(*id).unwrap_or_default().contains(b))
-        })
-        .ok_or_else(|| EngineError::Other("Replace Spine: select a blend and a path".into()))?;
-    let Some(&b) = blends.first() else { return Err(EngineError::Other("Replace Spine: select a blend and a path".into())) };
+    let &blend = blends.first()?;
+    let st = s.active()?;
+    let path = st.selection.objects.iter().copied().find(|id| {
+        !blends.contains(id)
+            && st.doc.node(*id).is_some_and(|n| n.path_data().is_some())
+            && !blends.iter().any(|b| st.doc.ancestry(*id).unwrap_or_default().contains(b))
+    })?;
+    Some((blend, path))
+}
+
+pub(super) fn can_replace_spine(s: &Session) -> std::result::Result<(), String> {
+    crate::cmd::has_selection(s)?;
+    crate::cmd::edit::no_symbol_part(s)?;
+    replace_spine_targets(s).map(|_| ()).ok_or_else(|| REPLACE_SPINE_SELECTION.into())
+}
+
+pub(super) fn blend_replace_spine(s: &mut Session, _: &Value) -> Result<Value> {
+    s.doc()?;
+    let (b, path) = replace_spine_targets(s).ok_or_else(|| EngineError::Other(REPLACE_SPINE_SELECTION.into()))?;
     s.edit("Replace Spine", |d, sel| {
         let spine = d.node(path).and_then(|n| n.path_data().cloned()).ok_or(EngineError::NoNode(path))?;
         d.remove(path)?;
         if let Some(NodeKind::Blend { children, spec }) = d.node_mut(b).map(|n| &mut n.kind) {
+            // A blend made without a spine gets this one.
+            spec.no_spine = false;
             spec.spine = Some(spine);
             spec.key_anchors.clear();
             keys_to_spine(children, spec);
@@ -517,7 +837,22 @@ pub(super) fn blend_replace_spine(s: &mut Session, _: &Value) -> Result<Value> {
     ok()
 }
 
+/// Is any selected blend one made without a spine?
+pub(super) fn any_without_spine(s: &Session) -> bool {
+    super::common::any_selected_of(s, is_blend, |n| matches!(&n.kind, NodeKind::Blend { spec, .. } if spec.no_spine))
+}
+
+const NO_BLEND_SPINE: &str = "the blend has no spine";
+
+pub(super) fn can_reverse_spine(s: &Session) -> std::result::Result<(), String> {
+    super::common::has_blend(s)?;
+    if any_without_spine(s) { Err(NO_BLEND_SPINE.into()) } else { Ok(()) }
+}
+
 pub(super) fn blend_reverse_spine(s: &mut Session, _: &Value) -> Result<Value> {
+    if any_without_spine(s) {
+        return Err(bad("object.blend.reverseSpine", NO_BLEND_SPINE));
+    }
     edit_blends(s, "Reverse Spine", |children, spec| {
         if spec.spine.is_some() && pin(children, spec) {
             // The keys keep their anchors, which now count from the other end.
@@ -546,5 +881,8 @@ pub(super) fn blend_reverse_stack(s: &mut Session, _: &Value) -> Result<Value> {
         // Each key keeps its place: on its anchor, or (spread evenly) with the spine reversed.
         spec.key_anchors.reverse();
         reverse_spine(spec);
+        // Each pair now blends the other way, so its contours are matched again.
+        spec.matches.clear();
+        spec.matches = vectorcraft_doc::blend::blend_matches(children, spec);
     })
 }

@@ -1,11 +1,14 @@
 # VectorCraft on air/OS
 
-This independent fork of VectorCraft 0.21.0 (upstream `36ef34dfd`) runs the full Rust app on
+This independent fork of VectorCraft 0.25.3 (upstream `0798e9c92`) runs the full Rust app on
 air/OS / Haiku (x86_64 and arm64). The document engine, the canvas renderer, every tool, panel,
 dialog, file format, Data Recovery, the preferences and the control channel are upstream's,
 unchanged; a native host (`apps/vectorcraft-haiku`) takes the place of eframe and winit, which
 don't run on Haiku. It is built the way the other Craft apps' air/OS ports are (PhotoCraft's and
 WordCraft's hosts are its templates), and lives in Deskbar's Media folder.
+
+The package installs `vectorcraft-cli` alongside the editor and links it into `bin`.
+PhotoCraft uses that copy to preview embedded AI, PDF and EPS artwork.
 
 ## What the host does
 
