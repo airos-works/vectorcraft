@@ -54,7 +54,9 @@ fn main() {
     println!("cargo::rerun-if-env-changed={}", font_folder::EMBED_VAR);
     println!("cargo::rustc-check-cfg=cfg(embedded_fonts)");
     // `VECTORCRAFT_EMBED_FONTS=1` compiles every face into a desktop build, as web builds are.
-    let embed_all = !wasm && std::env::var_os(font_folder::EMBED_VAR).is_some_and(|v| v == "1");
+    // Haiku installs the executable in a shared apps directory with no adjacent font folder.
+    let haiku = std::env::var_os("CARGO_CFG_TARGET_OS").is_some_and(|os| os == "haiku");
+    let embed_all = haiku || (!wasm && std::env::var_os(font_folder::EMBED_VAR).is_some_and(|v| v == "1"));
     if embed_all {
         println!("cargo::rustc-cfg=embedded_fonts");
     }
