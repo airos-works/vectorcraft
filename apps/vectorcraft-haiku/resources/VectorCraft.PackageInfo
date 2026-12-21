@@ -2,7 +2,7 @@ name vectorcraft
 version 0.25.3~airos1-1
 architecture x86_64
 summary "Vector illustration app"
-description "VectorCraft for air/OS: the Rust vector illustration app with native windows, menus, file panels, clipboard, printing and pen tablets; Vulkan rendering on supported hardware and a software fallback."
+description "VectorCraft for air/OS: the Rust vector illustration app with native windows, menus, file panels, clipboard, printing and pen tablets; Vulkan rendering on supported hardware and a software fallback. Includes vectorcraft-cli."
 packager "VectorCraft for air/OS"
 vendor "jmgasper"
 copyrights { "2026 VectorCraft contributors" }
@@ -11,6 +11,7 @@ urls { "https://github.com/airos-works/vectorcraft" }
 provides {
     vectorcraft = 0.25.3
     app:VectorCraft = 0.25.3
+    cmd:vectorcraft_cli = 0.25.3
 }
 requires {
     haiku >= r1~beta6

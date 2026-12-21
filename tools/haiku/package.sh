@@ -16,6 +16,10 @@ trap 'rm -rf -- "$STAGE"' EXIT
 DOCS="$STAGE/documentation/packages/vectorcraft"
 mkdir -p "$STAGE/bin" "$STAGE/apps" "$STAGE/data/deskbar/menu/Media" "$STAGE/boot/post-install" "$DOCS"
 "$HAIKU_CROSS-strip" -o "$STAGE/apps/VectorCraft" "$CARGO_TARGET_DIR/x86_64-unknown-haiku/release/VectorCraft"
+# PhotoCraft requires a regular file next to the editor for preview conversion.
+"$HAIKU_CROSS-strip" -o "$STAGE/apps/vectorcraft-cli" "$CARGO_TARGET_DIR/x86_64-unknown-haiku/release/vectorcraft-cli"
+chmod 755 "$STAGE/apps/vectorcraft-cli"
+ln -s ../apps/vectorcraft-cli "$STAGE/bin/vectorcraft-cli"
 (cd "$RES" && "$TOOLS/rc/rc" -o "$STAGE/VectorCraft.rsrc" VectorCraft.rdef)
 "$TOOLS/xres" -o "$STAGE/apps/VectorCraft" "$STAGE/VectorCraft.rsrc"
 "$TOOLS/resattr/resattr" -O -o "$STAGE/apps/VectorCraft" "$STAGE/VectorCraft.rsrc"
