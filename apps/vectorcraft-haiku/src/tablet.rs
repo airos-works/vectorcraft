@@ -15,7 +15,22 @@
 //! range of the pens the add-ons know; Pointer Events' convention (-90..90, positive to the right
 //! and towards the user) is the UI's.
 
-use vectorcraft_ui_egui::stylus::{PenPose, PenSample};
+use vectorcraft_tools::PenPose;
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct PenSample {
+    pub pressure: f32,
+    pub pose: PenPose,
+    pub eraser: bool,
+}
+impl PenSample {
+    pub fn reading(self) -> craft::behavior::PointerSample {
+        let mut p = craft::behavior::PointerSample::new(self.pressure);
+        p.tilt = self.pose.tilt.unwrap_or_default().map(f32::to_radians);
+        p.rotation = self.pose.rotation.unwrap_or_default().to_radians();
+        p.eraser = self.eraser;
+        p
+    }
+}
 
 /// `B_TABLET_POINTING_DEVICE` (`<Input.h>`).
 const TABLET: i32 = 3;
@@ -66,7 +81,7 @@ pub fn update(raw: Raw) -> Update {
                 (unit(x) * TILT_DEGREES, unit(y) * TILT_DEGREES)
             });
             let pressure = if raw.pressure.is_finite() { raw.pressure.clamp(0.0, 1.0) } else { 1.0 };
-            let pose = PenPose { tilt: raw.tilt.map(|_| [tilt_x, tilt_y]), rotation: None }.sanitized();
+            let pose = PenPose { tilt: raw.tilt.map(|_| [tilt_x, tilt_y]), rotation: None, wheel: None }.sanitized();
             Update::Pen(PenSample { pressure, eraser: raw.eraser, pose })
         }
         2 => Update::Keep,
@@ -111,7 +126,7 @@ mod tests {
 
     #[test]
     fn a_touch_from_hover_starts_at_the_lightest_pressure() {
-        let hover = PenSample { pressure: 0.0, eraser: true, pose: PenPose { tilt: Some([10.0, 0.0]), rotation: None } };
+        let hover = PenSample { pressure: 0.0, eraser: true, pose: PenPose { tilt: Some([10.0, 0.0]), rotation: None, wheel: None } };
         assert_eq!(contact(Some(hover)), Some(PenSample { pressure: CONTACT_PRESSURE, ..hover }));
         // Already pressing (a button pressed during the stroke), or no pen: nothing to change.
         assert_eq!(contact(Some(PenSample { pressure: 0.4, ..Default::default() })), None);

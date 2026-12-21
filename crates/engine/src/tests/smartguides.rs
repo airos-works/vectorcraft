@@ -1,9 +1,9 @@
 //! Smart Guides for the drawing tools, driven through the session (#506): where the Rectangle
 //! tool's corners and the Pen's anchors land, and the guides they show.
 
+use craft_geom::{Point, Rect};
 use serde_json::json;
 use vectorcraft_doc::NodeId;
-use vectorcraft_geom::{Point, Rect};
 use vectorcraft_tools::{Mods, Overlay, PointerEvent, PointerKind};
 
 use crate::tooling::ViewInfo;
@@ -87,6 +87,73 @@ fn a_pen_anchor_lines_up_with_another_objects_centre() {
     let pts: Vec<Point> = path.subpaths[0].anchors.iter().map(|a| a.p).collect();
     assert_eq!(pts[..2], [Point::new(300.0, 420.0), Point::new(150.0, 431.0)]);
     assert!((pts[2] - Point::new(100.0, 381.0)).hypot() < 1e-9, "{pts:?}");
+}
+
+/// View › Pixel Preview turns Smart Guides off in the tools: a moved square no longer lines up with
+/// the other square's top and shows no guide, and a Rectangle tool corner no longer lands on its
+/// anchor.
+#[test]
+fn pixel_preview_turns_smart_guides_off() {
+    for pixel in [false, true] {
+        let view = ViewInfo { pixel_preview: pixel, ..ViewInfo::default() };
+        let mut s = session();
+        let b = s.execute("shape.rectangle", &json!({"x": 400, "y": 300, "width": 50, "height": 50})).unwrap()["id"].as_u64().unwrap();
+        s.select_tool("selection", view).unwrap();
+        s.execute("select.set", &json!({"ids": [b]})).unwrap();
+        s.pointer(&PointerEvent::new(PointerKind::Down, 425.0, 325.0), view).unwrap();
+        for y in [300.0, 250.0, 200.0, 150.0, 128.0] {
+            s.pointer(&PointerEvent::new(PointerKind::Drag, 425.0, y), view).unwrap();
+        }
+        let guides = s.overlays(view).into_iter().filter(|o| matches!(o, Overlay::Line { .. } | Overlay::Label { .. })).count();
+        s.pointer(&PointerEvent::new(PointerKind::Up, 425.0, 128.0), view).unwrap();
+        let top = s.doc().unwrap().doc.node(NodeId(b)).unwrap().geometric_bounds().unwrap().y0;
+        assert_eq!((top, guides > 0), if pixel { (103.0, false) } else { (100.0, true) }, "Pixel Preview {pixel}");
+
+        s.select_tool("rectangle", view).unwrap();
+        for (kind, x, y) in
+            [(PointerKind::Down, 302.0, 297.0), (PointerKind::Drag, 250.0, 250.0), (PointerKind::Drag, 202.0, 203.0), (PointerKind::Up, 202.0, 203.0)]
+        {
+            s.pointer(&PointerEvent::new(kind, x, y), view).unwrap();
+        }
+        let r = made(&s);
+        assert_eq!((r.x0, r.y0), if pixel { (202.0, 203.0) } else { (200.0, 200.0) }, "Pixel Preview {pixel}");
+    }
+}
+
+/// Preferences › Smart Guides › Angle Ticks for Type on a Path: off (the default), the start
+/// bracket of type on a circle dragged 1.5° past the 65° tick stays where it was dragged; on, it
+/// lands on the tick.
+#[test]
+fn type_on_a_circle_brackets_snap_with_the_preference() {
+    for on in [false, true] {
+        let mut s = session();
+        let e = s.execute("shape.ellipse", &json!({"x": 300, "y": 300, "width": 200, "height": 200})).unwrap();
+        // The point at `deg` degrees counterclockwise from the right on the circle.
+        let at = |deg: f64| {
+            let t = deg.to_radians();
+            Point::new(400.0 + 100.0 * t.cos(), 400.0 - 100.0 * t.sin())
+        };
+        let start = at(60.0);
+        let r = s.execute("text.createInPath", &json!({"path": e["id"], "mode": "onPath", "text": "Around", "at": [start.x, start.y]})).unwrap();
+        let id = NodeId(r["id"].as_u64().unwrap());
+        s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+        if on {
+            s.execute("prefs.set", &json!({"key": "typePathAngleTicks", "value": true})).unwrap();
+        }
+        s.select_tool("selection", ViewInfo::default()).unwrap();
+        let (from, to) = (at(60.0), at(66.5));
+        pointer(&mut s, PointerKind::Down, from.x, from.y);
+        pointer(&mut s, PointerKind::Drag, to.x, to.y);
+        pointer(&mut s, PointerKind::Up, to.x, to.y);
+        let d = s.doc().unwrap();
+        let Some(vectorcraft_doc::NodeKind::Text(t)) = d.doc.node(id).map(|n| &n.kind) else { panic!("no type") };
+        let vectorcraft_doc::TextKind::OnPath { path, start, .. } = &t.kind else { panic!("not type on a path") };
+        let arc = craft_geom::ArcPath::new(path);
+        let p = t.xf * arc.at(start * arc.len()).0;
+        let angle = (400.0 - p.y).atan2(p.x - 400.0).to_degrees();
+        let want = if on { 65.0 } else { 66.5 };
+        assert!((angle - want).abs() < 0.02, "{on}: the start is at {angle}°");
+    }
 }
 
 /// Preferences › Smart Guides › Construction Guides: on (the default), a Pen anchor near the

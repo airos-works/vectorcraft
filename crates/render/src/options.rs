@@ -1,3 +1,5 @@
+use std::collections::HashSet;
+
 use super::geometry::region_pixels;
 use super::{Arc, NodeId, Rect, encode, proof};
 
@@ -35,17 +37,19 @@ pub fn raster_size(region: Rect, scale: f64) -> Result<(u32, u32), String> {
 pub struct RenderOptions {
     /// Outline (wireframe) view: 1 px black paths, no paint.
     pub outline: bool,
-    /// Pasteboard colour behind everything (premultiplied RGBA8); `None` = transparent.
+    /// Pasteboard color behind everything (straight-alpha RGBA8); `None` = transparent.
     pub background: Option<[u8; 4]>,
     /// Draw artboards as white rectangles (screen view). Export sets this to false.
     pub artboards: bool,
-    /// Objects not to draw (e.g. the object being edited by a live drag preview).
-    pub hidden: Vec<NodeId>,
+    /// Objects not to draw (e.g. the layers and fold lines the Fold Preview's print leaves out).
+    pub hidden: HashSet<NodeId>,
     /// Draw the layers as their Layer Options show them on screen: Preview off in outline, Dim
     /// Images fading their images (a template layer's too), a template in Preview in Outline view.
     pub dim_templates: bool,
     /// Soft proof / separations preview (see [`proof`]).
     pub proof: Option<proof::ProofSetup>,
+    /// Show the actual ink color when one plate is visible in Separations Preview.
+    pub color_single_plate: bool,
     /// Overprint Preview (see [`proof`] for what overprints).
     pub overprint_preview: bool,
     /// Trim View: clip the artwork to the artboards (nothing on the pasteboard is drawn).
@@ -92,6 +96,12 @@ pub struct RenderOptions {
     /// Images are sampled smoothly when scaled or rotated; off, each pixel takes its nearest image
     /// pixel (Pixel Preview with File Handling › Display Bitmaps as Anti-aliased Images off).
     pub smooth_images: bool,
+    /// A black-and-white colorized image (a 1-bit image mask) drawn magnified from its full pixels
+    /// keeps them hard, as a RIP prints it, whatever `smooth_images`; off, it is drawn as other
+    /// images are. Images stacked on one pixel grid follow their stack's rule either way.
+    /// Import comparison can pair an editable mask with a flattened image; it turns this off
+    /// to sample both representations consistently.
+    pub hard_image_masks: bool,
     /// Screen view in isolation mode: the isolated group or layer. Everything around it draws
     /// dimmed ([`ISOLATION_DIM`]).
     pub isolated: Option<NodeId>,
@@ -131,12 +141,37 @@ pub struct RenderOptions {
     /// above 0 it does the same for drop shadows, outer glows and inner glows. No raster made that
     /// way is kept (see `fx`). Off, they render as in a still frame.
     pub dragging: bool,
+    /// Screen views while a 3D and Materials panel control is dragged: 3D effects in Render
+    /// Settings › Rendered draw their image at Low quality (one sample a pixel and draft shadow
+    /// maps). Off, each draws at the quality it holds, as exports and printing do.
+    pub three_d_draft: bool,
     /// Appearance of Black's Rich Black: pure CMYK black (black ink alone at 100%) shows as RGB
     /// black. Off, it shows through the CMYK profile, a dark grey, as other colours do.
     pub rich_black: bool,
     /// Dashed strokes draw as solid lines, without their dashes (the Navigator's Draw Dashed Lines
     /// as Solid Lines). Off, they draw their dashes.
     pub solid_dashes: bool,
+    /// Raster effect images of one object that [`crate::casts_alone`] accepts: only the drop shadows
+    /// and outer glows it paints below all its art draw (its own, and those of its lowest fill or
+    /// stroke that paints), and the art does not. Off, everything draws.
+    pub shadows_only: bool,
+    /// Exports, printing and the images of raster effects: an Effect › Rasterize image of more than
+    /// 8.4 million pixels, up to 64 million and at most 32,768 pixels wide, is drawn on its own grid
+    /// in bands, except while interacting or dragging. Each row of the output raster must read at
+    /// most 8.4 million image pixels. Up to 32 bands draw at most 128 million pixels in total,
+    /// with each band at most 32,768 pixels on a side. Each drawing of the export has its own symbol
+    /// and image-stack allowances, as does each pattern tile. When this is off, past a limit, or
+    /// when a band meets an incomplete opacity mask or is denied work, the image uses the drawing's
+    /// resolution and the allowances it had before its bands. A completed banded image charges the
+    /// drawing for one draw. Repeated and discarded bands can spend one extra allowance of each
+    /// kind per drawing or tile. Once either is spent, later large images use that drawing's resolution.
+    /// Skipped or discarded eligible bands increment [`crate::rasterize_band_fallbacks`] so the
+    /// export can warn when the image uses the drawing's resolution.
+    /// A larger Rasterize inside one drawn in bands is made from the art drawn at the band's resolution.
+    pub rasterize_bands: bool,
+    /// Draw positive object and paint opacity at full strength with Normal blending.
+    /// Opacity masks keep their luminance, and transparent Bitmaps keep their live cutoff.
+    pub coverage_opacity: bool,
 }
 
 /// The opacity of the art around an isolated group or layer.
@@ -194,9 +229,10 @@ impl Default for RenderOptions {
             outline: false,
             background: None,
             artboards: false,
-            hidden: vec![],
+            hidden: HashSet::new(),
             dim_templates: true,
             proof: None,
+            color_single_plate: false,
             overprint_preview: false,
             trim: false,
             skip_templates: false,
@@ -213,6 +249,7 @@ impl Default for RenderOptions {
             trace_views: false,
             trace_source: None,
             smooth_images: true,
+            hard_image_masks: true,
             isolated: None,
             precise: false,
             supersample: false,
@@ -221,8 +258,12 @@ impl Default for RenderOptions {
             kept_images_only: false,
             interacting: false,
             dragging: false,
+            three_d_draft: false,
             rich_black: false,
             solid_dashes: false,
+            shadows_only: false,
+            rasterize_bands: false,
+            coverage_opacity: false,
         }
     }
 }
@@ -241,11 +282,11 @@ pub fn supersample_factor(w: u32, h: u32) -> Option<u32> {
     })
 }
 
-/// Average each `k`×`k` block of `src` (`w`×`h` pixels of 4 premultiplied bytes) into one pixel.
-pub(crate) fn downsample(src: &[u8], w: usize, h: usize, k: usize) -> Vec<u8> {
-    let (ow, oh) = (w / k.max(1), h / k.max(1));
+/// Average each `k`×`k` block of `src` (pixels of 4 premultiplied bytes in rows `w` wide) into one
+/// pixel of `out`, whose rows are `w` / `k` pixels wide.
+pub(crate) fn downsample(src: &[u8], w: usize, k: usize, out: &mut [u8]) {
+    let ow = w / k.max(1);
     let n = (k * k).max(1) as u32;
-    let mut out = vec![0u8; ow * oh * 4];
     for (o, px) in out.as_chunks_mut::<4>().0.iter_mut().enumerate() {
         let (ox, oy) = (o % ow.max(1), o / ow.max(1));
         let mut acc = [0u32; 4];
@@ -261,14 +302,35 @@ pub(crate) fn downsample(src: &[u8], w: usize, h: usize, k: usize) -> Vec<u8> {
             *d = ((a + n / 2) / n).min(255) as u8;
         }
     }
-    out
 }
 
-/// A rendered image (premultiplied RGBA8, row-major).
-pub struct Rendered {
+/// For each of `to` pixels spread over `from` (both above 0), the `from` pixels under it and the
+/// share of it each covers (summing to 1).
+fn area_spans(from: usize, to: usize) -> Vec<Vec<(usize, f64)>> {
+    let step = from as f64 / to as f64;
+    (0..to)
+        .map(|i| {
+            let (start, end) = ((i * from) as f64 / to as f64, ((i + 1) * from) as f64 / to as f64);
+            let first = start.floor() as usize;
+            let last = (end.ceil() as usize).max(first + 1).min(from);
+            (first..last)
+                .filter_map(|j| {
+                    let cover = end.min((j + 1) as f64) - start.max(j as f64);
+                    (cover > 0.0).then_some((j, cover / step))
+                })
+                .collect()
+        })
+        .collect()
+}
+
+/// A rendered image (premultiplied RGBA8, row-major). Its pixels are bytes, or, from
+/// [`crate::Renderer::render_words`], words of four bytes that hold each pixel's bytes in memory
+/// in the same order: a buffer aligned to four bytes, which a 4-byte pixel type can take over
+/// without a copy.
+pub struct Rendered<P = Vec<u8>> {
     pub width: u32,
     pub height: u32,
-    pub pixels: Vec<u8>,
+    pub pixels: P,
 }
 
 impl Rendered {
@@ -285,14 +347,118 @@ impl Rendered {
         }
         out
     }
+    /// This image at `width`×`height` pixels: each new pixel is the average of the area of this one
+    /// under it, the pixels at its edges weighted by how much of them it covers. Colors are averaged
+    /// premultiplied, so transparent pixels add no color. At the same size it is a copy. An error
+    /// when a side is 0 or the pixel buffer doesn't match the image size.
+    pub fn area_resized(&self, width: u32, height: u32) -> Result<Rendered, String> {
+        let (sw, sh) = (self.width as usize, self.height as usize);
+        if sw.checked_mul(sh).and_then(|n| n.checked_mul(4)) != Some(self.pixels.len()) {
+            return Err("the pixel buffer doesn't match the image size".into());
+        }
+        if sw == 0 || sh == 0 || width == 0 || height == 0 {
+            return Err(format!("a {sw} × {sh} image can't be resized to {width} × {height} pixels"));
+        }
+        if (width, height) == (self.width, self.height) {
+            return Ok(Rendered { width, height, pixels: self.pixels.clone() });
+        }
+        let (dw, dh) = (width as usize, height as usize);
+        let len = dw.checked_mul(dh).and_then(|n| n.checked_mul(4)).ok_or_else(|| format!("a {width} × {height} image is too large"))?;
+        let mut pixels = Vec::new();
+        pixels.try_reserve_exact(len).map_err(|e| format!("a {width} × {height} image: {e}"))?;
+        let (cols, rows) = (area_spans(sw, dw), area_spans(sh, dh));
+        let src: Vec<&[[u8; 4]]> = self.pixels.as_chunks::<4>().0.chunks_exact(sw).collect();
+        let mut acc = vec![[0f64; 4]; dw];
+        for row in &rows {
+            acc.fill([0.0; 4]);
+            for &(y, wy) in row {
+                let Some(line) = src.get(y) else { continue };
+                for (a, col) in acc.iter_mut().zip(&cols) {
+                    for &(x, wx) in col {
+                        if let Some(px) = line.get(x) {
+                            let w = wy * wx;
+                            for (s, v) in a.iter_mut().zip(px) {
+                                *s += w * f64::from(*v);
+                            }
+                        }
+                    }
+                }
+            }
+            for a in &acc {
+                pixels.extend(a.map(|v| v.round().clamp(0.0, 255.0) as u8));
+            }
+        }
+        Ok(Rendered { width, height, pixels })
+    }
     /// Encode as PNG without metadata (thumbnails, screenshots, embedded rasters; exports use
     /// [`encode`]).
     pub fn to_png(&self) -> Result<Vec<u8>, String> {
-        let mut buf = Vec::new();
-        let img = image::RgbaImage::from_raw(self.width, self.height, self.to_straight())
-            .ok_or("PNG encoding failed: pixel buffer doesn't match the image size")?;
-        img.write_to(&mut std::io::Cursor::new(&mut buf), image::ImageFormat::Png).map_err(|e| format!("PNG encoding failed: {e}"))?;
-        Ok(buf)
+        self.to_png_with(craft_image_codecs::PngCompression::Default)
+    }
+    /// [`Self::to_png`] with the zlib effort `compression`.
+    pub fn to_png_with(&self, compression: craft_image_codecs::PngCompression) -> Result<Vec<u8>, String> {
+        let img = craft_image_codecs::Image::from_raw(
+            self.width,
+            self.height,
+            craft_image_codecs::ChannelLayout::Rgba,
+            craft_image_codecs::SampleType::U8,
+            self.to_straight(),
+        )
+        .map_err(|e| format!("PNG encoding failed: {e}"))?;
+        let options = craft_image_codecs::EncodeOptions { png_compression: compression, ..Default::default() };
+        craft_image_codecs::encode(&img, craft_image_codecs::Format::Png, &options).map_err(|e| format!("PNG encoding failed: {e}"))
+    }
+    /// Each pixel's grey level and alpha: the Rec. 709 luma of its straight colour, with `bilevel`
+    /// black below 128 and white from there up. A clear pixel is white: no ink where a fill
+    /// colour colorizes the image.
+    fn gray_alpha(&self, bilevel: bool) -> Vec<u8> {
+        let straight = self.to_straight();
+        let px = straight.as_chunks::<4>().0;
+        px.iter()
+            .flat_map(|&[r, g, b, a]| {
+                let y = (0.2126 * f32::from(r) + 0.7152 * f32::from(g) + 0.0722 * f32::from(b)).round().clamp(0.0, 255.0) as u8;
+                let y = if a == 0 || (bilevel && y >= 128) {
+                    255
+                } else if bilevel {
+                    0
+                } else {
+                    y
+                };
+                [y, a]
+            })
+            .collect()
+    }
+    /// Encode as a greyscale PNG without metadata (Object › Rasterize's Grayscale colour model):
+    /// grey levels ([`Self::gray_alpha`]), with alpha only when some pixel isn't opaque.
+    pub fn to_gray_png(&self) -> Result<Vec<u8>, String> {
+        encode::png::encode_gray(&self.gray_alpha(false), self.width, self.height, &encode::png::PngOptions::default())
+    }
+    /// Encode in black and white (Object › Rasterize's Bitmap colour model): a 1-bit TIFF at `ppi`
+    /// when every pixel is opaque, else a grey PNG with alpha of only black and white (one-bit grey
+    /// with alpha is no format readers take). Returns the media type and the file.
+    pub fn to_bilevel(&self, ppi: f64) -> Result<(&'static str, Vec<u8>), String> {
+        let gray_alpha = self.gray_alpha(true);
+        let px = gray_alpha.as_chunks::<2>().0;
+        if !px.iter().all(|p| p[1] == 255) {
+            return Ok(("image/png", encode::png::encode_gray(&gray_alpha, self.width, self.height, &encode::png::PngOptions::default())?));
+        }
+        // WhiteIsZero: a set bit is black. Each row starts on a byte.
+        let mut bits = Vec::with_capacity(px.len() / 8 + self.height as usize);
+        for row in px.chunks(self.width.max(1) as usize) {
+            bits.extend(row.chunks(8).map(|byte| byte.iter().enumerate().fold(0u8, |b, (i, p)| b | u8::from(p[0] == 0) << (7 - i))));
+        }
+        let image = encode::tiff::Image {
+            width: self.width,
+            height: self.height,
+            data: &bits,
+            photometric: encode::tiff::Photometric::WhiteIsZero,
+            samples: 1,
+            bits: 1,
+            alpha: false,
+        };
+        let layout =
+            encode::tiff::Layout { byte_order: encode::tiff::ByteOrder::Little, compression: encode::tiff::Compression::PackBits, ppi, icc: None };
+        Ok(("image/tiff", encode::tiff::write(&image, &layout)?))
     }
     /// Encode as JPEG (flattened on white) at `quality` 1..=100.
     pub fn to_jpeg(&self, quality: u8) -> Result<Vec<u8>, String> {
@@ -300,7 +466,7 @@ impl Rendered {
     }
     /// Encode as lossless WebP.
     pub fn to_webp(&self) -> Result<Vec<u8>, String> {
-        encode::webp(self)
+        encode::webp(self, None, false)
     }
     /// Straight-alpha RGBA at (x, y).
     pub fn pixel(&self, x: u32, y: u32) -> [u8; 4] {

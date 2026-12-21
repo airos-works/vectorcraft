@@ -29,8 +29,10 @@ mod sketch_ink;
 mod texture;
 mod video;
 
+use std::f64::consts::{PI, TAU};
+
+use craft_geom::{Affine, Point, Rect, Vec2};
 use serde_json::Value;
-use vectorcraft_geom::{Affine, Point, Rect};
 
 use crate::util::{flag, num, text};
 
@@ -155,12 +157,14 @@ pub enum PixelFx {
     /// `texture_coverage` (0..40) says.
     Underpainting { brush_size: f64, texture_coverage: f64, texture: Texture, scaling: f64, relief: f64, light: Light, invert: bool },
     /// Artistic › Rough Pastels: diagonal pastel strokes `length` (0..40) long, bristle detail
-    /// (1..20), then a [`Texture`] surface scaled by `scaling` (0.5..2), in relief as strong as
-    /// `relief` (0..50) and lit from `light`; `invert` turns the surface's heights over.
+    /// (1..20), then a [`Texture`] surface (a loaded one included) scaled by `scaling` (0.5..2), in
+    /// relief as strong as `relief` (0..50) and lit from `light`; `invert` turns the surface's
+    /// heights over.
     RoughPastels { length: f64, detail: f64, texture: Texture, scaling: f64, relief: f64, light: Light, invert: bool },
-    /// Blur › Radial Blur around the object's centre: along arcs (spin, an arc of `amount`°) or
-    /// along rays (zoom, the content scaled by up to about ±`amount`/2 %), averaging 2^`passes` samples.
-    RadialBlur { amount: f64, zoom: bool, passes: u32 },
+    /// Blur › Radial Blur around its Blur Center, `center` (0..1 across and down the object's
+    /// bounds; (0.5, 0.5) the object's centre): along arcs (spin, an arc of `amount`°) or along
+    /// rays (zoom, the content scaled by up to about ±`amount`/2 %), averaging 2^`passes` samples.
+    RadialBlur { amount: f64, zoom: bool, passes: u32, center: [f64; 2] },
     /// Blur › Smart Blur (Normal mode): each pixel averaged with the neighbours within `radius`
     /// whose colour differs from its own by no more than `threshold` levels, over a grid of
     /// `samples` × `samples` neighbours at most.
@@ -172,8 +176,8 @@ pub enum PixelFx {
     AccentedEdges { width: f64, brightness: f64, smoothness: f64 },
     /// Brush Strokes › Angled Strokes: diagonal strokes `length` long, the light areas' and the
     /// dark areas' going opposite ways, split as `balance` (0..100) says, as crisp as `sharpness`
-    /// (0..10).
-    AngledStrokes { balance: f64, length: f64, sharpness: f64 },
+    /// (0..10), with its intrinsic axes carried by `basis`.
+    AngledStrokes { balance: f64, length: f64, sharpness: f64, basis: Affine },
     /// Brush Strokes › Crosshatch: pencil hatching `length` long along both diagonals, as crisp
     /// as `sharpness` (0..20), in `strength` (1..3) passes.
     Crosshatch { length: f64, sharpness: f64, strength: u32 },
@@ -280,13 +284,16 @@ pub enum PixelFx {
     /// black, lit at the centre by `light` (0..10).
     StainedGlass { cell: f64, border: f64, light: f64 },
     /// Texture › Texturizer: a `texture` surface scaled by `scaling` (0.5..2), in relief as strong
-    /// as `relief` (0..50), lit from `light`, its heights turned over when `invert`.
-    Texturizer { texture: Texture, scaling: f64, relief: f64, light: Light, invert: bool },
+    /// as `relief` (0..50), lit from `light`, its heights turned over when `invert`, with its
+    /// surface axes carried by `basis`.
+    Texturizer { texture: Texture, scaling: f64, relief: f64, light: Light, invert: bool, basis: Affine },
     /// Video › De-Interlace: the odd (or `even`) field lines made again from the others, by
     /// duplication or, with `interpolate`, by averaging.
     DeInterlace { even: bool, interpolate: bool },
     /// Video › NTSC Colors: colours a television signal can't carry made less saturated.
     NtscColors,
+    /// Effect › SVG Filters: an SVG `<filter>` element run on the pixels.
+    Svg(crate::svg_filter::SvgFilterFx),
 }
 
 /// What a raster's colour channels hold, for the filters that treat them apart (Color Halftone
@@ -312,9 +319,12 @@ pub struct PixelSpace {
     pub to_doc: Affine,
     /// The size of a pixel in document units.
     pub px: f64,
-    /// The object's centre (document coordinates): where Radial Blur blurs around, and where the
-    /// Pixelate filters' patterns are anchored (so they move with the object).
+    /// The object's centre (document coordinates): where Radial Blur blurs around by default, and
+    /// where the Pixelate filters' patterns are anchored (so they move with the object).
     pub center: Point,
+    /// The width and height of the object's bounds (document units), centred on `center`: Radial
+    /// Blur's Blur Center lies at a share of them.
+    pub size: Vec2,
     /// What the colour channels hold.
     pub channels: Channels,
     /// The height of a line of the document's raster grid (document units: 72 / Document Raster
@@ -324,6 +334,9 @@ pub struct PixelSpace {
     /// Glass's light fades out over it.
     pub extent: f64,
 }
+
+/// Color Halftone's screen angle parameters with their defaults (degrees).
+const SCREEN_ANGLES: [(&str, f64); 4] = [("channel1", 108.0), ("channel2", 162.0), ("channel3", 90.0), ("channel4", 45.0)];
 
 /// Effect `id`'s parameters `p` (defaults merged in) as a [`PixelFx`]; `None` for other effects.
 pub(crate) fn parse(id: &str, p: &Value) -> Option<PixelFx> {
@@ -379,7 +392,7 @@ pub(crate) fn parse(id: &str, p: &Value) -> Option<PixelFx> {
         "artistic.roughPastels" => PixelFx::RoughPastels {
             length: num(p, "strokeLength", 6.0).clamp(0.0, 40.0),
             detail: num(p, "strokeDetail", 10.0).clamp(1.0, 20.0),
-            texture: Texture::parse(text(p, "texture", "canvas")),
+            texture: Texture::parse_with(text(p, "texture", "canvas"), p.get(TEXTURE_IMAGE).and_then(Value::as_str)),
             scaling: num(p, "scaling", 100.0).clamp(50.0, 200.0) / 100.0,
             relief: num(p, "relief", 4.0).clamp(0.0, 50.0),
             light: Light::parse(text(p, "lightDirection", "top")),
@@ -419,6 +432,7 @@ pub(crate) fn parse(id: &str, p: &Value) -> Option<PixelFx> {
             amount: num(p, "amount", 10.0).clamp(1.0, 100.0),
             zoom: text(p, "method", "spin").eq_ignore_ascii_case("zoom"),
             passes: quality([("draft", 4), ("good", 6), ("best", 8)], 6),
+            center: [num(p, "centerX", 0.5).clamp(0.0, 1.0), num(p, "centerY", 0.5).clamp(0.0, 1.0)],
         },
         "blur.smart" => PixelFx::SmartBlur {
             radius: num(p, "radius", 3.0).clamp(0.1, 100.0),
@@ -435,6 +449,7 @@ pub(crate) fn parse(id: &str, p: &Value) -> Option<PixelFx> {
             balance: num(p, "directionBalance", 50.0).clamp(0.0, 100.0),
             length: num(p, "strokeLength", 15.0).clamp(3.0, 50.0),
             sharpness: num(p, "sharpness", 3.0).clamp(0.0, 10.0),
+            basis: texture_basis(p),
         },
         "brushStrokes.crosshatch" => PixelFx::Crosshatch {
             length: num(p, "strokeLength", 9.0).clamp(3.0, 50.0),
@@ -557,8 +572,7 @@ pub(crate) fn parse(id: &str, p: &Value) -> Option<PixelFx> {
         },
         "pixelate.colorHalftone" => PixelFx::ColorHalftone {
             max_radius: num(p, "maxRadius", 8.0).clamp(4.0, 127.0),
-            angles: [("channel1", 108.0), ("channel2", 162.0), ("channel3", 90.0), ("channel4", 45.0)]
-                .map(|(k, d)| num(p, k, d).clamp(-360.0, 360.0)),
+            angles: SCREEN_ANGLES.map(|(k, d)| num(p, k, d).clamp(-360.0, 360.0)),
         },
         "pixelate.crystallize" => PixelFx::Crystallize { cell: num(p, "cellSize", 10.0).clamp(3.0, 300.0) },
         "pixelate.mezzotint" => PixelFx::Mezzotint { kind: Mezzotint::parse(text(p, "type", "fineDots")) },
@@ -592,26 +606,34 @@ pub(crate) fn parse(id: &str, p: &Value) -> Option<PixelFx> {
             relief: num(p, "relief", 4.0).clamp(0.0, 50.0),
             light: Light::parse(text(p, "lightDirection", "top")),
             invert: flag(p, "invert", false),
+            basis: texture_basis(p),
         },
         "video.deinterlace" => PixelFx::DeInterlace {
             even: text(p, "eliminate", "odd").eq_ignore_ascii_case("even"),
             interpolate: text(p, "create", "duplication").eq_ignore_ascii_case("interpolation"),
         },
         "video.ntscColors" => PixelFx::NtscColors,
+        crate::SVG_FILTER => PixelFx::Svg(crate::svg_filter::SvgFilterFx::parse(p)?),
         _ => return None,
     })
 }
 
 impl PixelFx {
+    /// Whether the effect paints only where its input has pixels, so a transparent input stays
+    /// transparent. An SVG filter can paint without any, as one with an `feFlood` does.
+    pub(crate) fn needs_paint(&self) -> bool {
+        !matches!(self, PixelFx::Svg(_))
+    }
+
     /// How far beyond `bounds` (the content's, document units) the effect can paint.
     pub fn outset(&self, bounds: Rect) -> f64 {
-        // From the centre to the farthest corner, and to the nearest side.
-        let far = 0.5 * bounds.width().hypot(bounds.height());
-        let near = 0.5 * bounds.width().min(bounds.height());
         match *self {
-            // A rotated corner reaches the circle through the corners.
-            PixelFx::RadialBlur { zoom: false, .. } => (far - near).max(0.0),
-            PixelFx::RadialBlur { amount, zoom: true, .. } => far * (blur::zoom_extent(amount).exp() - 1.0),
+            // A rotated corner reaches the circle about the Blur Center through the farthest corner.
+            PixelFx::RadialBlur { zoom: false, center, .. } => {
+                let (far, near) = blur::center_reach(bounds, center);
+                (far - near).max(0.0)
+            }
+            PixelFx::RadialBlur { amount, zoom: true, center, .. } => blur::center_reach(bounds, center).0 * (blur::zoom_extent(amount).exp() - 1.0),
             PixelFx::SmartBlur { radius, .. } => radius,
             PixelFx::AccentedEdges { .. } => 0.0,
             // Strokes reach out of the object as far as they reach into it.
@@ -666,6 +688,7 @@ impl PixelFx {
             PixelFx::Crystallize { cell } | PixelFx::Pointillize { cell } | PixelFx::StainedGlass { cell, .. } => 1.5 * cell,
             // A square whose centre is on the object is drawn whole.
             PixelFx::Patchwork { square, .. } => square.max(1.0),
+            PixelFx::Svg(ref f) => f.outset(bounds),
         }
     }
 
@@ -703,7 +726,6 @@ impl PixelFx {
             PixelFx::Charcoal { thickness, detail, .. } => Some(sketch_ink::charcoal_reach(thickness, detail)),
             PixelFx::Photocopy { detail, .. } => Some(sketch_ink::copy_reach(detail)),
             PixelFx::Stamp { smoothness, .. } => Some(sketch_ink::stamp_reach(smoothness)),
-            PixelFx::GlowingEdges { width, smoothness, .. } => Some(width.max(smoothness * 3.0)),
             // The cells around the pixel's, and the cells around theirs.
             // (Without a usable grid there are no dots: see `pixelate::color_halftone`.)
             PixelFx::ColorHalftone { max_radius, .. } => {
@@ -726,8 +748,9 @@ impl PixelFx {
             PixelFx::WaterPaper { fiber_length, .. } => {
                 Some(sketch::water_paper_shift(fiber_length) + 3.0 * (0.06 * fiber_length.clamp(3.0, 50.0)).max(0.35))
             }
-            // Cutout's palette and Torn Edges' peak-normalised edges come from the whole object.
-            PixelFx::Cutout { .. } | PixelFx::TornEdges { .. } => None,
+            // Cutout's palette and the peak-normalized edges of Torn Edges and Glowing Edges come
+            // from the whole object.
+            PixelFx::Cutout { .. } | PixelFx::TornEdges { .. } | PixelFx::GlowingEdges { .. } => None,
             // The softened tones around the pixel.
             PixelFx::NeonGlow { size, .. } => Some(3.0 * artistic::glow_spread(size)),
             PixelFx::PlasticWrap { smoothness, .. } => Some(artistic::plastic_reach(smoothness)),
@@ -745,12 +768,17 @@ impl PixelFx {
             // The lines above and below.
             PixelFx::DeInterlace { .. } => Some(video::MAX_LINE),
             PixelFx::NtscColors => Some(0.0),
+            // A filter's object bounding box is the whole object's.
+            PixelFx::Svg(_) => None,
         }
     }
 
     /// Run the effect on `data`, `w` × `h` premultiplied RGBA8 pixels lying in the document as
     /// `space` says. Does nothing when the sizes don't match.
     pub fn apply(&self, data: &mut [u8], w: usize, h: usize, space: &PixelSpace) {
+        if let PixelFx::Svg(f) = self {
+            return f.apply(data, w, h, space);
+        }
         let Some(px) = pixels(data, w, h) else { return };
         let to_px = |len: f64| len / space.px.max(1e-9);
         match *self {
@@ -777,7 +805,7 @@ impl PixelFx {
             PixelFx::RoughPastels { length, detail, ref texture, scaling, relief, light, invert } => {
                 artistic::rough_pastels(px, w, h, space, length, detail, texture, scaling, relief, light, invert)
             }
-            PixelFx::RadialBlur { amount, zoom, passes } => blur::radial(px, w, h, space, amount, zoom, passes),
+            PixelFx::RadialBlur { amount, zoom, passes, center } => blur::radial(px, w, h, space, amount, zoom, passes, center),
             PixelFx::SmartBlur { radius, threshold, samples, mode: SmartBlurMode::Normal } => {
                 blur::smart(px, w, h, to_px(radius), threshold, samples)
             }
@@ -785,7 +813,11 @@ impl PixelFx {
                 blur::smart_edges(px, w, h, to_px(radius), threshold, samples, mode == SmartBlurMode::OverlayEdge)
             }
             PixelFx::AccentedEdges { width, brightness, smoothness } => brushstrokes::accented_edges(px, w, h, space, width, brightness, smoothness),
-            PixelFx::AngledStrokes { balance, length, sharpness } => brushstrokes::angled_strokes(px, w, h, space, balance, length, sharpness),
+            PixelFx::AngledStrokes { balance, length, sharpness, basis } => {
+                let axes = [brushstrokes::RIGHT, brushstrokes::LEFT];
+                let axes = if basis == Affine::IDENTITY { axes } else { axes.map(|v| texture_axis(basis, v)) };
+                brushstrokes::angled_strokes(px, w, h, space, (balance, length, sharpness), axes);
+            }
             PixelFx::Crosshatch { length, sharpness, strength } => brushstrokes::crosshatch(px, w, h, space, length, sharpness, strength),
             PixelFx::DarkStrokes { balance, black, white } => brushstrokes::dark_strokes(px, w, h, space, balance, black, white),
             PixelFx::InkOutlines { length, dark, light } => brushstrokes::ink_outlines(px, w, h, space, length, dark, light),
@@ -824,11 +856,12 @@ impl PixelFx {
             PixelFx::MosaicTiles { tile, grout, lighten } => texture::mosaic_tiles(px, w, h, space, tile, grout, lighten),
             PixelFx::Patchwork { square, relief } => texture::patchwork(px, w, h, space, square, relief),
             PixelFx::StainedGlass { cell, border, light } => texture::stained_glass(px, w, h, space, cell, border, light),
-            PixelFx::Texturizer { ref texture, scaling, relief, light, invert } => {
-                texture::texturizer(px, w, h, space, texture, scaling, relief, light, invert)
+            PixelFx::Texturizer { ref texture, scaling, relief, light, invert, basis } => {
+                texture::texturizer_with_basis(px, w, h, space, texture, (scaling, relief, light, invert), basis)
             }
             PixelFx::DeInterlace { even, interpolate } => video::deinterlace(px, w, h, space, even, interpolate),
             PixelFx::NtscColors => video::ntsc(px),
+            PixelFx::Svg(_) => {}
         }
     }
 }
@@ -837,6 +870,164 @@ impl PixelFx {
 /// otherwise.
 fn pick<T: Clone>(table: &[(&str, &str)], all: &[T], value: &str, default: T) -> T {
     table.iter().zip(all).find(|((_, v), _)| v.eq_ignore_ascii_case(value)).map_or(default, |(_, t)| t.clone())
+}
+
+/// The shortest that a direction's unit vector may become under a Transform effect and still give
+/// a direction ([`turned_directions`]).
+const MIN_TURNED: f64 = 1e-9;
+
+/// How close (radians) two directions' angles to a turned direction must be to count as equally
+/// near ([`nearest`]).
+const TIE: f64 = 1e-9;
+
+/// The intrinsic texture frame kept when geometry effects are expanded.
+const TEXTURE_BASIS: &str = "_textureBasis";
+
+/// Read a stored texture frame: four finite linear coefficients with a finite inverse.
+/// Rendering and command validation use the same rule for saved effect parameters.
+pub fn valid_texture_basis(value: &Value) -> Option<Affine> {
+    let [a, b, c, d] = value.as_array()?.as_slice() else { return None };
+    let (a, b, c, d) = (a.as_f64()?, b.as_f64()?, c.as_f64()?, d.as_f64()?);
+    let basis = Affine::new([a, b, c, d, 0.0, 0.0]);
+    (basis.is_finite() && basis.inverse().is_finite()).then_some(basis)
+}
+
+fn texture_basis(p: &Value) -> Affine {
+    p.get(TEXTURE_BASIS).and_then(valid_texture_basis).unwrap_or(Affine::IDENTITY)
+}
+
+/// Carry texture axes through the Transform. A uniform scale keeps the existing length and
+/// scaling options in charge of size. Baked effects retain the frame when the Transform is removed.
+fn turned_texture_basis(id: &str, p: &Value, a: Affine) -> Option<(&'static str, Value)> {
+    if !matches!(id, "brushStrokes.angledStrokes" | "texture.texturizer") || a == Affine::IDENTITY {
+        return None;
+    }
+    let scale = a.determinant().abs().sqrt();
+    if !(scale.is_finite() && scale > MIN_TURNED) {
+        return None;
+    }
+    let basis = Affine::scale(1.0 / scale) * a * texture_basis(p);
+    let [a, b, c, d, _, _] = basis.as_coeffs();
+    (basis.is_finite() && basis.inverse().is_finite()).then(|| (TEXTURE_BASIS, serde_json::json!([a, b, c, d])))
+}
+
+/// The parameters of pixel filter `id` (params `p`, defaults not merged in) that set a direction
+/// on the page, as `a` turns them: `a` is the linear part of a Transform effect listed after the
+/// filter, which turns, reflects and scales what the filter paints. A light direction or stroke
+/// direction becomes the one nearest to where `a` takes it, the one clockwise of it when two are
+/// equally near ([`snapped`]); `later` is the map the filter still goes through when it is drawn,
+/// after `a`. Color Halftone's screen angles (degrees counterclockwise from the page's horizontal)
+/// turn with `a`, from 0 up to 360. Angled Strokes and Texturizer also carry their intrinsic
+/// texture axes. A direction that `a` takes to no direction (a zero scale) stays as it is.
+pub(crate) fn turned_directions(id: &str, p: &Value, a: Affine, later: Affine) -> Vec<(&'static str, Value)> {
+    enum Kind {
+        Light(&'static str),
+        Stroke,
+        Screens,
+    }
+    let basis = turned_texture_basis(id, p, a);
+    let kind = match id {
+        "sketch.basRelief" => Kind::Light("bottom"),
+        "artistic.underpainting" | "artistic.roughPastels" | "sketch.conteCrayon" | "sketch.plaster" | "texture.texturizer" => Kind::Light("top"),
+        "brushStrokes.sprayedStrokes" | "sketch.graphicPen" => Kind::Stroke,
+        "pixelate.colorHalftone" => Kind::Screens,
+        _ => return basis.into_iter().collect(),
+    };
+    let p = crate::merged_params(id, p);
+    let mut turned = match kind {
+        Kind::Light(default) => {
+            let light = Light::parse(text(&p, "lightDirection", default));
+            snapped(&Light::ALL, Light::toward, light, a, later, false)
+                .and_then(|t| name_of(&LIGHT_DIRECTIONS, &Light::ALL, t))
+                .map(|name| vec![("lightDirection", Value::from(name))])
+                .unwrap_or_default()
+        }
+        Kind::Stroke => {
+            let direction = StrokeDirection::parse(text(&p, "strokeDirection", "rightDiagonal"));
+            snapped(&StrokeDirection::ALL, StrokeDirection::along, direction, a, later, true)
+                .and_then(|t| name_of(&STROKE_DIRECTIONS, &StrokeDirection::ALL, t))
+                .map(|name| vec![("strokeDirection", Value::from(name))])
+                .unwrap_or_default()
+        }
+        // A screen at θ° runs along (cos θ, −sin θ) on the page (y down).
+        Kind::Screens => SCREEN_ANGLES
+            .iter()
+            .filter_map(|&(key, default)| {
+                let t = num(&p, key, default).clamp(-360.0, 360.0).to_radians();
+                let v = mapped(a, Vec2::new(t.cos(), -t.sin()))?;
+                let degrees = ((-v.y).atan2(v.x).to_degrees() * 1e6).round() / 1e6;
+                Some((key, Value::from(degrees.rem_euclid(360.0) + 0.0)))
+            })
+            .collect(),
+    };
+    turned.extend(basis);
+    turned
+}
+
+/// Normalize a stored texture direction without an absolute length cutoff. Normalize finite
+/// mapped vectors by their largest component, preserving tiny axes after cancellation. If mapping
+/// overflows, rescale the coefficients first. A malformed or collapsed axis keeps its direction.
+fn texture_axis(basis: Affine, v: Vec2) -> Vec2 {
+    let [a, b, c, d, _, _] = basis.as_coeffs();
+    let u = Vec2::new(a * v.x + c * v.y, b * v.x + d * v.y);
+    let u = if u.is_finite() {
+        let scale = u.x.abs().max(u.y.abs());
+        Vec2::new(u.x / scale, u.y / scale)
+    } else {
+        let scale = a.abs().max(b.abs()).max(c.abs()).max(d.abs());
+        Vec2::new((a / scale) * v.x + (c / scale) * v.y, (b / scale) * v.x + (d / scale) * v.y)
+    };
+    let length = u.hypot();
+    if u.is_finite() && length > 0.0 { u / length } else { v }
+}
+
+/// Where the linear part of `a` takes direction `v`; `None` when it takes it to no direction.
+fn mapped(a: Affine, v: Vec2) -> Option<Vec2> {
+    let w = (a * v.to_point()) - (a * Point::ORIGIN);
+    (w.is_finite() && w.hypot() > MIN_TURNED).then_some(w)
+}
+
+/// The entry of `all` to store for `from` (directions `dir`) once `a` turns it: the one nearest to
+/// where `a` takes it ([`nearest`]). When the stored entry is still to be mapped by `later` and
+/// rounded again as it is drawn, it is the entry nearest to that among those that `later` takes to
+/// the entry nearest to where `later` after `a` takes `from`, so that the drawn direction is
+/// rounded once. `None` when `a` takes `from` to no direction.
+fn snapped<T: Copy + PartialEq>(all: &[T], dir: fn(T) -> Vec2, from: T, a: Affine, later: Affine, axis: bool) -> Option<T> {
+    let v = mapped(a, dir(from))?;
+    let turned = nearest(all, dir, v, axis)?;
+    if later == Affine::IDENTITY {
+        return Some(turned);
+    }
+    let Some(target) = mapped(later * a, dir(from)).and_then(|w| nearest(all, dir, w, axis)) else { return Some(turned) };
+    let fits: Vec<T> = all.iter().copied().filter(|&t| mapped(later, dir(t)).and_then(|w| nearest(all, dir, w, axis)) == Some(target)).collect();
+    nearest(&fits, dir, v, axis).or(Some(turned))
+}
+
+/// The entry of `all` whose direction (`dir`, page axes with y down) is nearest to `v` by angle,
+/// a direction and its opposite counting as the same with `axis`. Of two equally near, the one
+/// clockwise of `v` on the page.
+fn nearest<T: Copy>(all: &[T], dir: impl Fn(T) -> Vec2, v: Vec2, axis: bool) -> Option<T> {
+    let period = if axis { PI } else { TAU };
+    let at = v.atan2();
+    let mut best: Option<(T, f64)> = None;
+    for &t in all {
+        // How far clockwise of `v` the entry lies, within half a period either way.
+        let d = (dir(t).atan2() - at).rem_euclid(period);
+        let d = if d > period / 2.0 { d - period } else { d };
+        let better = match best {
+            None => true,
+            Some((_, b)) => d.abs() < b.abs() - TIE || (d.abs() <= b.abs() + TIE && d > b),
+        };
+        if better {
+            best = Some((t, d));
+        }
+    }
+    best.map(|(t, _)| t)
+}
+
+/// The value in `table` of entry `t` of `all` (the same order).
+fn name_of<T: PartialEq>(table: &[(&'static str, &'static str)], all: &[T], t: T) -> Option<&'static str> {
+    table.iter().zip(all).find(|(_, u)| **u == t).map(|((_, v), _)| *v)
 }
 
 /// `data` as `w` × `h` RGBA pixels, `None` when it isn't that size (or is empty).

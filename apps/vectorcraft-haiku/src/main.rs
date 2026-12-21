@@ -30,9 +30,6 @@ mod viewports;
 #[path = "../../vectorcraft/src/automation_args.rs"]
 mod automation_args;
 #[cfg(target_os = "haiku")]
-#[path = "../../vectorcraft/src/control_server.rs"]
-mod control_server;
-#[cfg(target_os = "haiku")]
 mod gpu;
 #[cfg(target_os = "haiku")]
 mod host;
@@ -60,7 +57,6 @@ mod shell;
 
 // What the shared `prefs.rs` reaches through `super::`.
 #[cfg(target_os = "haiku")]
-use vectorcraft_engine::cmd::fileio;
 #[cfg(target_os = "haiku")]
 use vectorcraft_ui_egui::VectorcraftApp;
 
@@ -107,6 +103,7 @@ VECTORCRAFT_NATIVE_MENU=0 (in-window menus), VECTORCRAFT_CONFIG_DIR, VECTORCRAFT
 struct Args {
     files: Vec<String>,
     control_port: Option<u16>,
+    token: Option<String>,
     read_roots: Vec<std::path::PathBuf>,
     write_roots: Vec<std::path::PathBuf>,
 }
@@ -126,7 +123,10 @@ fn parse_args() -> Result<Option<Args>, String> {
         match a.as_str() {
             "--version" => {
                 let sha = option_env!("VECTORCRAFT_BUILD_SHA").map(|s| format!(" ({})", &s[..s.len().min(12)])).unwrap_or_default();
-                let _ = std::io::Write::write_all(&mut std::io::stdout(), format!("vectorcraft {}{sha} for air/OS\n", env!("CARGO_PKG_VERSION")).as_bytes());
+                let _ = std::io::Write::write_all(
+                    &mut std::io::stdout(),
+                    format!("vectorcraft {}{sha} for air/OS\n", env!("CARGO_PKG_VERSION")).as_bytes(),
+                );
                 return Ok(None);
             }
             "--help" | "-h" => {
@@ -139,12 +139,15 @@ fn parse_args() -> Result<Option<Args>, String> {
             _ => files.push(a),
         }
     }
-    let control_port = match control.port {
-        Some(port) => Some(port),
-        None => automation_args::env_control_port(std::env::var_os("VECTORCRAFT_CONTROL_PORT"))?,
-    };
+    use craft::automation::args::{ControlOptions, EnvNames};
+    let options = ControlOptions::resolve(control.options(), &EnvNames::for_app("VECTORCRAFT")).map_err(|e| e.to_string())?;
+    let control_port = options.port;
+    let token = control_port.map(|_| options.server_token()).transpose().map_err(|e| e.to_string())?;
+    if let Some(token) = &token {
+        eprintln!("VectorCraft: {}", options.token_notice(token));
+    }
     let automation_args::AutomationArgs { read_roots, write_roots, .. } = roots;
-    Ok(Some(Args { files, control_port, read_roots, write_roots }))
+    Ok(Some(Args { files, control_port, token, read_roots, write_roots }))
 }
 
 #[cfg(target_os = "haiku")]
@@ -165,11 +168,11 @@ fn native_main() -> Result<(), String> {
     let logger = logging::install();
     if let Some(logger) = logger {
         match prefs::log_dir().filter(|_| prefs::prefs_enabled()) {
-            Some(dir) => match logger.attach_dir(&dir) {
+            Some(dir) => match logging::attach(logger, &dir) {
                 Ok(path) => log::info!(target: services::LOG, "VectorCraft {} for air/OS, log file {}", env!("CARGO_PKG_VERSION"), path.display()),
                 Err(e) => log::warn!(target: services::LOG, "no log file: {e}"),
             },
-            None => logger.no_file(),
+            None => {}
         }
     }
     let roots = match args.control_port {
@@ -185,11 +188,11 @@ fn native_main() -> Result<(), String> {
     vectorcraft_ui_egui::i18n::detect_system_lang_in_background();
     // VectorCraft's own Fonts folder, which text.addFontFiles copies fonts into.
     prefs_dir::install_fonts();
-    let saved = prefs::read_prefs();
+    let saved = shell::WindowGeometry::read();
     let scale = host::ui_scale();
     // The size saved with the preferences (points), or the desktop app's first size; the system
     // centres the window on the active monitor.
-    let size = saved.as_ref().and_then(|ui| ui.window).map_or([1440.0, 900.0], |g| g.size).map(|v| if v.is_finite() { v.clamp(400.0, 16000.0) } else { 800.0 } * scale);
+    let size = saved.map_or([1440.0, 900.0], |g| g.size).map(|v| if v.is_finite() { v.clamp(400.0, 16000.0) } else { 800.0 } * scale);
     // The main window opens before the interface starts, so it shows at once.
     let root = host::open_window(&host::WindowSpec {
         title: "VectorCraft".into(),
@@ -200,7 +203,7 @@ fn native_main() -> Result<(), String> {
         decorations: true,
         resizable: true,
         visible: true,
-        zoomed: saved.as_ref().and_then(|ui| ui.window).is_some_and(|g| g.maximized),
+        zoomed: saved.is_some_and(|g| g.maximized),
         fullscreen: false,
         floating: false,
         buttons: [true; 3],
@@ -212,7 +215,7 @@ fn native_main() -> Result<(), String> {
         .spawn(move || {
             let result = vectorcraft_engine::guard::catch_panic(|| {
                 let ctx = egui::Context::default();
-                shell::Shell::start(ctx, root, scale, saved, args.files, args.control_port, roots).map(|mut shell| {
+                shell::Shell::start(ctx, root, scale, saved, args.files, args.control_port.zip(args.token), roots).map(|mut shell| {
                     shell.run();
                     shell.finish();
                 })

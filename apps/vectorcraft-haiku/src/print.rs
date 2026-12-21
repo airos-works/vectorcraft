@@ -79,7 +79,17 @@ pub struct Options {
 
 impl Default for Options {
     fn default() -> Self {
-        Options { title: String::new(), copies: 1, collate: true, duplex: None, grayscale: false, color: false, landscape: None, setup: false, pages: None }
+        Options {
+            title: String::new(),
+            copies: 1,
+            collate: true,
+            duplex: None,
+            grayscale: false,
+            color: false,
+            landscape: None,
+            setup: false,
+            pages: None,
+        }
     }
 }
 
@@ -165,15 +175,14 @@ impl PageSource for PdfPages {
         let pages = self.pdf.pages();
         let page = pages.get(page).ok_or_else(|| failed("the PDF has fewer pages"))?;
         let (w, h) = (u16::try_from(width).map_err(|_| failed("page too large"))?, u16::try_from(height).map_err(|_| failed("page too large"))?);
-        let settings =
-            hayro::RenderSettings {
-                x_scale: scale,
-                y_scale: scale,
-                width: Some(w),
-                height: Some(h),
-                bg_color: hayro::vello_cpu::color::palette::css::WHITE,
-                ..hayro::RenderSettings::default()
-            };
+        let settings = hayro::RenderSettings {
+            x_scale: scale,
+            y_scale: scale,
+            width: Some(w),
+            height: Some(h),
+            bg_color: hayro::vello_cpu::color::palette::css::WHITE,
+            ..hayro::RenderSettings::default()
+        };
         let cache = hayro::RenderCache::new();
         let pixmap = hayro::render(page, &cache, &hayro::hayro_interpret::InterpreterSettings::default(), &settings);
         // Drawn on opaque white: premultiplied is the same as straight.
@@ -239,7 +248,14 @@ pub fn place(page: (f32, f32), paper: [f32; 4], printable: [f32; 4], landscape: 
     let (w, h) = if rotate { (ph, pw) } else { (pw, ph) };
     let shrink = (paper_w / w).min(paper_h / h).min(1.0);
     let (w, h) = (w * shrink, h * shrink);
-    Placement { rotate, width: w, height: h, shrink, x: paper[0] + (paper_w - w) / 2.0 - printable[0], y: paper[1] + (paper_h - h) / 2.0 - printable[1] }
+    Placement {
+        rotate,
+        width: w,
+        height: h,
+        shrink,
+        x: paper[0] + (paper_w - w) / 2.0 - printable[0],
+        y: paper[1] + (paper_h - h) / 2.0 - printable[1],
+    }
 }
 
 /// Pixels a point for a page drawn `width` x `height` points on a printer of `dpi`.
@@ -321,7 +337,8 @@ pub fn strips(image: &Image, grayscale: bool) -> Vec<Strip> {
         }
         let (sw, sh) = (right - left + 1, bottom - top + 1);
         let gray = grayscale
-            || (top..=bottom).all(|y| row(y).get(left * 4..(right + 1) * 4).is_some_and(|r| r.as_chunks::<4>().0.iter().all(|p| p[0] == p[1] && p[1] == p[2])));
+            || (top..=bottom)
+                .all(|y| row(y).get(left * 4..(right + 1) * 4).is_some_and(|r| r.as_chunks::<4>().0.iter().all(|p| p[0] == p[1] && p[1] == p[2])));
         let mut pixels = Vec::with_capacity(sw * sh * if gray { 1 } else { 4 });
         for y in top..=bottom {
             let r = row(y).get(left * 4..(right + 1) * 4).unwrap_or(&[]);
@@ -662,7 +679,12 @@ mod native {
                     height: s.height as i32,
                     stride: (s.width * if s.gray { 1 } else { 4 }) as i32,
                     gray: i32::from(s.gray),
-                    destination: [s.x as f32 / scale, s.y as f32 / scale, (s.x + s.width) as f32 / scale - dot, (s.y + s.height) as f32 / scale - dot],
+                    destination: [
+                        s.x as f32 / scale,
+                        s.y as f32 / scale,
+                        (s.x + s.width) as f32 / scale - dot,
+                        (s.y + s.height) as f32 / scale - dot,
+                    ],
                 })
                 .collect();
             // Bitmaps drawn larger than they are (a 600 dpi printer) are smoothed.

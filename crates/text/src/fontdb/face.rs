@@ -4,7 +4,20 @@ use super::traits::{FaceKeys, FontTraits};
 use super::{Arc, GlyphId, HashMap, Location, LocationRef, MetadataProvider, Size, StringId};
 
 /// The most glyphs one [`outline_points`] lookup reads, composite components included.
-const MAX_OUTLINE_VISITS: usize = 65_536;
+pub(crate) const MAX_OUTLINE_VISITS: usize = 65_536;
+
+#[cfg(test)]
+thread_local! {
+    /// How many glyphs [`outline_points`] read on this thread ([`outline_glyphs_read`]).
+    static OUTLINE_GLYPHS_READ: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// How many glyphs [`outline_points`] lookups have read on this thread, composite components
+/// included.
+#[cfg(test)]
+pub(crate) fn outline_glyphs_read() -> usize {
+    OUTLINE_GLYPHS_READ.get()
+}
 
 /// Unhinted TrueType contour points in glyph order, including transformed composite components.
 /// A point cap, a depth bound and `visits`, the number of glyphs the whole lookup may still read,
@@ -20,6 +33,8 @@ fn outline_points(font: &skrifa::FontRef<'_>, gid: GlyphId, depth: usize, visits
         return None;
     }
     *visits = visits.checked_sub(1)?;
+    #[cfg(test)]
+    OUTLINE_GLYPHS_READ.set(OUTLINE_GLYPHS_READ.get() + 1);
     let glyph = font.loca(None).ok()?.get(gid, &font.glyf().ok()?)?.into_glyph()?;
     match glyph {
         Glyph::Simple(simple) => {
@@ -70,24 +85,63 @@ fn outline_points(font: &skrifa::FontRef<'_>, gid: GlyphId, depth: usize, visits
 /// The family used when a requested family is unknown (Illustrator's Myriad Pro analogue).
 pub const FALLBACK_FAMILY: &str = "Source Sans 3";
 
-/// The fonts every database starts with (feature `bundled-fonts`, on by default).
-#[cfg(feature = "bundled-fonts")]
-pub(super) static BUNDLED: &[&[u8]] = &[
-    include_bytes!("../../../../assets/fonts/SourceSans3-Regular.ttf"),
-    include_bytes!("../../../../assets/fonts/SourceSans3-Semibold.ttf"),
-    include_bytes!("../../../../assets/fonts/SourceSans3-Bold.ttf"),
-    include_bytes!("../../../../assets/fonts/SourceSans3-It.ttf"),
-    include_bytes!("../../../../assets/fonts/SourceSerif4-Regular.ttf"),
-    include_bytes!("../../../../assets/fonts/Inter-Regular.ttf"),
-    include_bytes!("../../../../assets/fonts/Inter-Medium.ttf"),
-    include_bytes!("../../../../assets/fonts/Inter-SemiBold.ttf"),
-    include_bytes!("../../../../assets/fonts/JetBrainsMono-Regular.ttf"),
-];
+/// Inter Regular, one of the [`BUNDLED`] fonts, which the interface's font stack uses too. A
+/// desktop build reads it from the font folder, and it is `None` when the folder lacks it or its
+/// face can't be read.
+#[cfg(all(feature = "bundled-fonts", not(target_arch = "wasm32"), not(embedded_fonts)))]
+pub(crate) fn inter_regular() -> Option<&'static [u8]> {
+    crate::font_folder::FOLDER.bundled("Inter-Regular.ttf")
+}
+
+/// Inter Regular, one of the [`BUNDLED`] fonts, which the interface's font stack uses too.
+#[cfg(all(feature = "bundled-fonts", any(target_arch = "wasm32", embedded_fonts)))]
+pub(crate) fn inter_regular() -> Option<&'static [u8]> {
+    Some(INTER_REGULAR)
+}
+
+#[cfg(all(feature = "bundled-fonts", any(target_arch = "wasm32", embedded_fonts)))]
+static INTER_REGULAR: &[u8] = include_bytes!("../../../../assets/fonts/Inter-Regular.ttf");
+
+/// Without `bundled-fonts` there is no bundled Inter.
+#[cfg(not(feature = "bundled-fonts"))]
+pub(crate) fn inter_regular() -> Option<&'static [u8]> {
+    None
+}
+
+/// Source Sans 3 Regular, the [`FALLBACK_FAMILY`]: the one bundled font compiled into desktop
+/// builds.
+#[cfg(all(feature = "bundled-fonts", not(target_arch = "wasm32"), not(embedded_fonts)))]
+static SOURCE_SANS_REGULAR: &[u8] = include_bytes!("../../../../assets/fonts/SourceSans3-Regular.ttf");
+
+/// The fonts every database starts with (feature `bundled-fonts`, on by default): Source Sans 3
+/// Regular, then the font folder's `assets/fonts` faces that it holds and that can be read.
+#[cfg(all(feature = "bundled-fonts", not(target_arch = "wasm32"), not(embedded_fonts)))]
+pub(super) static BUNDLED: std::sync::LazyLock<Vec<&'static [u8]>> = std::sync::LazyLock::new(|| {
+    let folder = &crate::font_folder::FOLDER;
+    std::iter::once(SOURCE_SANS_REGULAR).chain(crate::font_folder::list::BUNDLED_FONTS.iter().filter_map(|name| folder.bundled(name))).collect()
+});
+
+/// The fonts every database starts with (feature `bundled-fonts`, on by default), compiled in: web
+/// builds, and desktop builds made with `VECTORCRAFT_EMBED_FONTS=1`.
+#[cfg(all(feature = "bundled-fonts", any(target_arch = "wasm32", embedded_fonts)))]
+pub(super) static BUNDLED: std::sync::LazyLock<Vec<&'static [u8]>> = std::sync::LazyLock::new(|| {
+    vec![
+        include_bytes!("../../../../assets/fonts/SourceSans3-Regular.ttf"),
+        include_bytes!("../../../../assets/fonts/SourceSans3-Semibold.ttf"),
+        include_bytes!("../../../../assets/fonts/SourceSans3-Bold.ttf"),
+        include_bytes!("../../../../assets/fonts/SourceSans3-It.ttf"),
+        include_bytes!("../../../../assets/fonts/SourceSerif4-Regular.ttf"),
+        INTER_REGULAR,
+        include_bytes!("../../../../assets/fonts/Inter-Medium.ttf"),
+        include_bytes!("../../../../assets/fonts/Inter-SemiBold.ttf"),
+        include_bytes!("../../../../assets/fonts/JetBrainsMono-Regular.ttf"),
+    ]
+});
 
 /// Without `bundled-fonts` a database starts with none: the embedder adds its fonts
 /// ([`FontDb::add_font`]); until then text has no glyphs.
 #[cfg(not(feature = "bundled-fonts"))]
-pub(super) static BUNDLED: &[&[u8]] = &[];
+pub(super) static BUNDLED: std::sync::LazyLock<Vec<&'static [u8]>> = std::sync::LazyLock::new(Vec::new);
 
 /// An axis setting of a variable font: the axis tag (`wght`) and its value in user units (700).
 pub type Variation = ([u8; 4], f32);
@@ -97,6 +151,9 @@ pub type Variation = ([u8; 4], f32);
 pub(super) const MAX_AXES: usize = 64;
 
 pub(super) const MAX_INSTANCES: usize = 512;
+
+/// The most shaping plans a face keeps ([`FontFace::shape_plan`]); past it the oldest is dropped.
+const MAX_PLANS: usize = 32;
 
 /// One axis of a variable font's design space, as its `fvar` table lists it: the tag (`wght`), its
 /// name in the font's name table (`Weight`; the tag when it has none) and its range and default,
@@ -113,9 +170,10 @@ pub struct VariationAxis {
 }
 
 /// Faces of variable fonts instanced at axis settings their named instances don't have
-/// ([`FontDb::instance`]). Each setting of a face keeps its id for the life of the process, so a
+/// ([`FontDb::instance`]). Each setting of a face keeps its id while the face is loaded, so a
 /// laid-out glyph's face can be found again ([`FontDb::face_by_id`]) after the built face was
-/// dropped to bound the memory the cache holds.
+/// dropped to bound the memory the cache holds. A rescan that drops the face drops its settings
+/// too, and the settings of the faces instanced from them ([`FontDb::load_system_fonts`]).
 #[derive(Default)]
 pub(super) struct Instances {
     /// The id of each face and setting.
@@ -131,6 +189,39 @@ pub(super) type InstanceKey = (u32, Vec<([u8; 4], u32)>);
 
 /// How many instanced faces [`Instances::live`] holds at most.
 pub(crate) const MAX_LIVE_INSTANCES: usize = 256;
+
+/// A font file's size in bytes (a suitcase font's resource fork's) and its modification time, or
+/// `None` for the time when the file system does not give one ([`FontFace::file_stamp`]).
+pub(super) type FileStamp = (u64, Option<std::time::SystemTime>);
+
+/// The [`FileStamp`] of the file at `path` now; `None` when its metadata cannot be read.
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) fn file_stamp(path: &std::path::Path) -> Option<FileStamp> {
+    let meta = std::fs::metadata(path).ok()?;
+    // A suitcase font has nothing in its data fork: its fonts are in the resource fork.
+    let len = if meta.len() == 0 { crate::suitcase::fork_len(path) } else { meta.len() };
+    Some((len, meta.modified().ok()))
+}
+
+/// Whether a face read from `path` when it had `stamp` may join the loaded faces: true without a
+/// path or a stamp (a rescan checks a face without a stamp, [`FontDb::load_system_fonts`]), else
+/// whether the file's [`FileStamp`] is still `stamp`. Called with the faces' write lock held, so a
+/// rescan ([`FontDb::load_system_fonts`]) runs either before the check or after the face joins.
+/// Always true on wasm.
+pub(super) fn stamp_current(path: Option<&std::path::Path>, stamp: Option<FileStamp>) -> bool {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        match (path, stamp) {
+            (Some(p), Some(s)) => file_stamp(p) == Some(s),
+            _ => true,
+        }
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = (path, stamp);
+        true
+    }
+}
 
 #[derive(Clone)]
 pub(super) enum FontBytes {
@@ -163,6 +254,11 @@ pub struct FontFace {
     /// The file the face was read from (cataloged system fonts); `None` for the bundled fonts and
     /// fonts added as bytes.
     pub(super) path: Option<std::path::PathBuf>,
+    /// The [`FileStamp`] [`Self::path`] had just before the face's bytes were read from it; `None`
+    /// without a path, or when the file's metadata could not be read then. A rescan drops a face
+    /// whose file now has another stamp, or whose metadata can no longer be read, and a face
+    /// without a stamp whose file's metadata can now be read ([`FontDb::load_system_fonts`]).
+    pub(super) file_stamp: Option<FileStamp>,
     pub(crate) upem: f64,
     /// Ascender in font units (positive = up).
     pub(crate) ascent: f64,
@@ -184,16 +280,41 @@ pub struct FontFace {
     pub(super) location: Location,
     /// [`Self::variations`] for the shaper (advances, kerning, feature variations).
     pub(crate) instance: Option<harfrust::ShaperInstance>,
+    /// The shaping plans made for this face, newest last ([`Self::shape_plan`]).
+    pub(super) plans: std::sync::Mutex<Vec<Arc<harfrust::ShapePlan>>>,
     /// [`Self::ideographic_centre`], read once: layout asks for it per glyph.
     pub(super) ideographic_centre: std::sync::OnceLock<f64>,
     /// [`Self::icf_margins`], read once.
     pub(super) icf_margins: std::sync::OnceLock<IcfMargins>,
+    /// [`Self::path_align_heights`], read once.
+    pub(super) path_align: std::sync::OnceLock<PathAlignHeights>,
     /// Has `sbix` or `CBDT` strikes: colour bitmap glyphs ([`FontDb::glyph_image`]).
     pub(super) colour_bitmaps: bool,
     /// Has `COLR` colour glyphs ([`FontDb::glyph_colour`]).
     pub(super) colour_layers: bool,
     /// Has an `SVG ` table: OpenType SVG glyphs ([`FontDb::glyph_colour`]).
     pub(super) svg_glyphs: bool,
+    /// What the `GSUB` table substitutes ([`Self::substitutions`]), read the first time it is asked
+    /// for.
+    pub(super) gsub: std::sync::OnceLock<super::gsub::GsubIndex>,
+    /// [`Self::unencoded_glyphs`], read once.
+    pub(super) unencoded: std::sync::OnceLock<std::sync::Arc<[u32]>>,
+    /// [`Self::mapped_chars`], read once.
+    pub(super) char_list: std::sync::OnceLock<Arc<[(char, u32)]>>,
+    /// [`Self::name_owner`]'s glyph names to characters, read once.
+    pub(super) named_chars: std::sync::OnceLock<std::collections::HashMap<String, char>>,
+    /// [`Self::glyph_name`]'s names by glyph id, read once.
+    pub(super) glyph_names: std::sync::OnceLock<Vec<Option<Box<str>>>>,
+}
+
+impl vectorcraft_doc::FileFontFace for FontFace {
+    fn id(&self) -> u32 {
+        self.id
+    }
+
+    fn bytes(&self) -> &[u8] {
+        self.data()
+    }
 }
 
 /// Where the ideographic character face (ICF) lies inside the ideographic em box: its distance
@@ -206,6 +327,26 @@ pub struct IcfMargins {
     pub right: f64,
     pub left: f64,
 }
+
+/// The heights above the baseline, in ems, that Type on a Path's Align to Path runs along the
+/// path ([`FontFace::path_align_heights`]). These are VectorCraft's own values.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct PathAlignHeights {
+    /// Ascender: the top of the face's em box ([`FontFace::em_box_top`]).
+    pub(crate) top: f64,
+    /// Descender (negative): the bottom of the font's bounding box (`head`), else the face's
+    /// descent.
+    pub(crate) bottom: f64,
+    /// Center: half the height of the top of the H above the baseline in whole thousandths of an
+    /// em, else half the OS/2 cap height, else the middle of the em box.
+    pub(crate) center: f64,
+}
+
+/// The characters whose ink an ideographic face's em box is centered on, the first the face has.
+const EM_BOX_IDEOGRAPHS: [char; 4] = ['永', '鬱', '곬', '・'];
+
+/// A box-drawing character whose ink, in an ideographic face, is one em tall: the em box.
+const EM_BOX_CROSS: char = '┼';
 
 impl std::fmt::Debug for FontFace {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -225,6 +366,45 @@ impl FontFace {
     }
     pub(crate) fn hb(&self) -> Option<harfrust::FontRef<'_>> {
         harfrust::FontRef::from_index(self.data(), self.index).ok()
+    }
+    /// The shaping plan for a buffer of `direction`, `script` and `language` shaped with
+    /// `features` by `shaper` (made from this face at [`Self::instance`]): the plan made earlier for
+    /// the same properties, else a new one, which the face keeps for later (at most [`MAX_PLANS`]).
+    /// A plan depends on these properties alone, so text shaped with it comes out as with a plan
+    /// made for it.
+    pub(crate) fn shape_plan(
+        &self,
+        shaper: &harfrust::Shaper<'_>,
+        direction: harfrust::Direction,
+        script: Option<harfrust::Script>,
+        language: Option<&harfrust::Language>,
+        features: &[harfrust::Feature],
+    ) -> Arc<harfrust::ShapePlan> {
+        #[cfg(any(test, feature = "test-fonts"))]
+        if !crate::test_fonts::keeps_shape_plans() {
+            return Arc::new(harfrust::ShapePlan::new(shaper, direction, script, language, features));
+        }
+        let key = harfrust::ShapePlanKey::new(script, direction).language(language).instance(self.instance.as_ref()).features(features);
+        let kept = |plans: &[Arc<harfrust::ShapePlan>]| plans.iter().rev().find(|p| key.matches(p)).cloned();
+        if let Some(plan) = kept(&self.plans.lock().unwrap_or_else(|e| e.into_inner())) {
+            return plan;
+        }
+        // Made without the lock held: other threads keep shaping with this face meanwhile.
+        let plan = Arc::new(harfrust::ShapePlan::new(shaper, direction, script, language, features));
+        let mut plans = self.plans.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(made) = kept(&plans) {
+            return made;
+        }
+        if plans.len() >= MAX_PLANS {
+            plans.remove(0);
+        }
+        plans.push(plan.clone());
+        plan
+    }
+    /// Tests: how many shaping plans the face holds.
+    #[cfg(test)]
+    pub(crate) fn plans_kept(&self) -> usize {
+        self.plans.lock().unwrap_or_else(|e| e.into_inner()).len()
     }
     /// The face's index in its font file (collections hold several).
     pub(crate) fn index(&self) -> u32 {
@@ -283,18 +463,60 @@ impl FontFace {
     pub fn x_height(&self) -> f64 {
         self.x_height
     }
+    /// The height of the capital letters in font units, positive (estimated from the ascent when
+    /// the font has no OS/2 value).
+    pub fn cap_height(&self) -> f64 {
+        self.cap_height
+    }
     /// The line gap the font asks for between lines, in font units (from the same table as
     /// [`vertical_metrics`](Self::vertical_metrics); 0 when it has none).
     pub fn line_gap(&self) -> f64 {
         self.skrifa().map_or(0.0, |f| f64::from(f.metrics(Size::unscaled(), self.location()).leading)).max(0.0)
     }
+    /// The height of the face's character cell on Windows (the OS/2 table's `usWinAscent` plus
+    /// `usWinDescent`, at the face's location in a variable font), in font units; `None` when the
+    /// font has no OS/2 table or the sum isn't positive.
+    pub fn win_cell_height(&self) -> Option<f64> {
+        self.win_ascent_descent().map(|(a, d)| a + d)
+    }
+    /// The face's character cell on Windows above and below the baseline (the OS/2 table's
+    /// `usWinAscent` and `usWinDescent`, at the face's location in a variable font), in font
+    /// units; `None` when the font has no OS/2 table or the sum isn't positive.
+    pub fn win_ascent_descent(&self) -> Option<(f64, f64)> {
+        use skrifa::raw::TableProvider;
+        let f = self.skrifa()?;
+        let o = f.os2().ok()?;
+        // A variable font's MVAR table moves usWinAscent (`hcla`) and usWinDescent (`hcld`):
+        // https://learn.microsoft.com/en-us/typography/opentype/spec/mvar
+        let varied = |tag: &[u8; 4]| {
+            f.mvar().ok().and_then(|m| m.metric_delta(skrifa::Tag::new(tag), self.location().coords()).ok()).map_or(0.0, |d| d.to_f64())
+        };
+        let (a, d) = (f64::from(o.us_win_ascent()) + varied(b"hcla"), f64::from(o.us_win_descent()) + varied(b"hcld"));
+        (a + d > 0.0 && (a + d).is_finite()).then_some((a, d))
+    }
+    /// The average width of the face's characters (the OS/2 table's `xAvgCharWidth`), in font
+    /// units; `None` when the font has no OS/2 table or gives no positive width.
+    pub fn average_char_width(&self) -> Option<f64> {
+        use skrifa::raw::TableProvider;
+        let w = f64::from(self.skrifa()?.os2().ok()?.x_avg_char_width());
+        (w > 0.0).then_some(w)
+    }
     /// Every mapped character and its glyph id, sorted by code point (the Glyphs panel).
     pub fn chars(&self) -> Vec<(char, u32)> {
-        let Some(f) = self.skrifa() else { return vec![] };
-        let mut v: Vec<(char, u32)> = f.charmap().mappings().filter_map(|(cp, g)| char::from_u32(cp).map(|c| (c, g.to_u32()))).collect();
-        v.sort_unstable_by_key(|x| x.0);
-        v.dedup_by_key(|x| x.0);
-        v
+        self.mapped_chars().to_vec()
+    }
+    /// [`Self::chars`], read from the font once for the face and shared by every caller. Empty when
+    /// the font cannot be read or maps no character.
+    pub fn mapped_chars(&self) -> Arc<[(char, u32)]> {
+        self.char_list
+            .get_or_init(|| {
+                let Some(f) = self.skrifa() else { return Arc::from([]) };
+                let mut v: Vec<(char, u32)> = f.charmap().mappings().filter_map(|(cp, g)| char::from_u32(cp).map(|c| (c, g.to_u32()))).collect();
+                v.sort_unstable_by_key(|x| x.0);
+                v.dedup_by_key(|x| x.0);
+                v.into()
+            })
+            .clone()
     }
     /// Advance width of glyph `gid` in font units.
     pub fn advance(&self, gid: u32) -> f64 {
@@ -302,6 +524,30 @@ impl FontFace {
             .and_then(|f| f.glyph_metrics(Size::unscaled(), self.location()).advance_width(GlyphId::new(gid)))
             .map(|a| a as f64)
             .unwrap_or(self.upem * 0.5)
+    }
+    /// Advance width of glyph `gid` in font units with its variation delta unrounded: at a variable
+    /// font's non-default location, the `hmtx` advance plus the `HVAR` delta, or, without `HVAR`, the
+    /// `gvar` delta of the advance phantom point. [`advance`](Self::advance) rounds that delta to a
+    /// whole unit. The same as [`advance`](Self::advance) at the default location and when the font
+    /// has neither table.
+    pub fn unrounded_advance(&self, gid: u32) -> f64 {
+        use skrifa::raw::TableProvider;
+        let coords = self.location.coords();
+        if coords.iter().all(|c| c.to_f32() == 0.0) {
+            return self.advance(gid);
+        }
+        let Some(f) = self.skrifa() else { return self.advance(gid) };
+        let g = GlyphId::new(gid);
+        let Some(base) = f.glyph_metrics(Size::unscaled(), LocationRef::default()).advance_width(g) else { return self.advance(gid) };
+        let delta = if let Ok(hvar) = f.hvar() {
+            hvar.advance_delta(g, coords).map_or(0.0, |d| d.to_f64())
+        } else if let (Ok(gvar), Ok(glyf), Ok(loca)) = (f.gvar(), f.glyf(), f.loca(None)) {
+            // The phantom points are the left side bearing's, the advance's, the top's and the bottom's.
+            gvar.phantom_point_deltas(&glyf, &loca, coords, g).ok().flatten().map_or(0.0, |d| (d[1].x - d[0].x).to_f64())
+        } else {
+            return self.advance(gid);
+        };
+        f64::from(base) + delta
     }
     /// The coordinates of the carets inside ligature glyph `gid`, in font units, in the order the
     /// font lists them: the font's ligature caret list (`GDEF` `LigCaretList`,
@@ -361,12 +607,18 @@ impl FontFace {
     /// The caret positions inside ligature glyph `gid` set across, in font units from its left
     /// edge, left to right: the x coordinates of the font's ligature caret list. `None` when the
     /// font lists no carets for the glyph, lists a number other than `count`, or gives positions
-    /// that are not increasing inside the glyph's advance.
+    /// that are not increasing inside the glyph's advance with its variation delta unrounded
+    /// ([`unrounded_advance`](Self::unrounded_advance)).
     pub fn ligature_carets(&self, gid: u32, count: usize) -> Option<Vec<f64>> {
+        self.ligature_carets_and_advance(gid, count).map(|(carets, _)| carets)
+    }
+    /// [`ligature_carets`](Self::ligature_carets) with the [`unrounded_advance`](Self::unrounded_advance)
+    /// they were checked against.
+    pub(crate) fn ligature_carets_and_advance(&self, gid: u32, count: usize) -> Option<(Vec<f64>, f64)> {
         let carets = self.ligature_caret_coordinates(gid, count, false)?;
-        let advance = self.advance(gid);
+        let advance = self.unrounded_advance(gid);
         let inside = carets.iter().all(|x| *x > 0.0 && *x < advance) && carets.windows(2).all(|w| w[0] < w[1]);
-        inside.then_some(carets)
+        inside.then_some((carets, advance))
     }
     /// The caret positions inside ligature glyph `gid` standing upright in vertical type, in font
     /// units down from the top of its cell, top to bottom: the y coordinates of the font's ligature
@@ -379,20 +631,57 @@ impl FontFace {
         inside.then(|| carets.iter().rev().map(|y| top - y).collect())
     }
     /// Glyph `gid` set upright in vertical type, from the font's vertical metrics: (its advance down
-    /// the column, the height above the baseline of its vertical origin, the top of its cell), in
-    /// font units. The origin is the `VORG` table's, else the glyph's top plus its top side bearing.
+    /// the column, the height above the baseline of its vertical origin, which is the top of its
+    /// cell), in font units. The origin is the `VORG` table's, else the glyph's top plus its top side bearing.
+    /// At a variable font's non-default location both take their variation deltas unrounded. The
+    /// advance takes the `VVAR` table's advance height delta. The origin takes `VVAR`'s origin delta
+    /// with `VORG`, else the glyph's top at the location plus its top side bearing and `VVAR`'s
+    /// delta for it. A font without `VVAR` takes the advance delta from the `gvar` deltas of the
+    /// glyph's top and bottom phantom points, and a font whose `VVAR` has no top side bearing deltas
+    /// takes the origin from the top phantom point: the default top plus the top side bearing, moved
+    /// by its delta. A font with neither top side bearing deltas nor phantom points (`CFF2`
+    /// outlines) takes the glyph's top at the location plus its top side bearing
+    /// (<https://learn.microsoft.com/en-us/typography/opentype/spec/vvar>,
+    /// <https://learn.microsoft.com/en-us/typography/opentype/spec/gvar>).
     /// `None` when the font has no vertical metrics (`vhea`/`vmtx`), or they make no sense.
     pub fn vertical_glyph(&self, gid: u32) -> Option<(f64, f64)> {
         use skrifa::raw::TableProvider;
         let f = self.skrifa()?;
         let vmtx = f.vmtx().ok()?;
         let g = GlyphId::new(gid);
-        let advance = f64::from(vmtx.advance(g)?);
+        let coords = self.location.coords();
+        let varied = coords.iter().any(|c| c.to_f32() != 0.0);
+        let vvar = f.vvar().ok().filter(|_| varied);
+        // The deltas of the phantom points: the left side bearing's, the advance's, the top's and the
+        // bottom's, none for a glyph with no variation data (whose phantom points stay where they
+        // are while its components' outlines may move). Read once, and only when `VVAR` leaves a
+        // value out.
+        let phantom_deltas = std::cell::OnceCell::new();
+        let phantom = || {
+            *phantom_deltas.get_or_init(|| match (varied, f.gvar(), f.glyf(), f.loca(None)) {
+                (true, Ok(gvar), Ok(glyf), Ok(loca)) => {
+                    gvar.phantom_point_deltas(&glyf, &loca, coords, g).ok().map(|d| d.unwrap_or([Default::default(); 4]))
+                }
+                _ => None,
+            })
+        };
+        let advance_delta = match &vvar {
+            Some(v) => v.advance_delta(g, coords).map_or(0.0, |d| d.to_f64()),
+            None => phantom().map_or(0.0, |p| (p[2].y - p[3].y).to_f64()),
+        };
+        let advance = f64::from(vmtx.advance(g)?) + advance_delta;
+        let top_at = |location| f.glyph_metrics(Size::unscaled(), location).bounds(g).map_or(self.ascent, |b| f64::from(b.y_max));
         let origin = match f.vorg() {
-            Ok(vorg) => f64::from(vorg.vertical_origin_y(g)),
+            Ok(vorg) => f64::from(vorg.vertical_origin_y(g)) + vvar.as_ref().and_then(|v| v.v_origin_y_delta(g, coords)).map_or(0.0, |d| d.to_f64()),
             Err(_) => {
-                let top = f.glyph_metrics(Size::unscaled(), self.location()).bounds(g).map_or(self.ascent, |b| f64::from(b.y_max));
-                top + f64::from(vmtx.side_bearing(g)?)
+                let side_bearing = f64::from(vmtx.side_bearing(g)?);
+                match vvar.as_ref().and_then(|v| v.tsb_delta(g, coords)) {
+                    Some(d) => top_at(self.location()) + side_bearing + d.to_f64(),
+                    None => match phantom() {
+                        Some(p) => top_at(LocationRef::default()) + side_bearing + p[2].y.to_f64(),
+                        None => top_at(self.location()) + side_bearing,
+                    },
+                }
             }
         };
         let em = self.upem;
@@ -416,6 +705,111 @@ impl FontFace {
     /// <https://learn.microsoft.com/en-us/typography/opentype/spec/baselinetags>
     pub fn icf_margins(&self) -> IcfMargins {
         *self.icf_margins.get_or_init(|| self.icf_from_base().or_else(|| self.icf_from_glyphs()).unwrap_or_default())
+    }
+
+    /// The lines Type on a Path's Align to Path runs along the path, in ems above the baseline
+    /// ([`PathAlignHeights`]): the top of the em box ([`Self::em_box_top`], else 0.88 em), the
+    /// bottom of the font's bounding box, and half the height of the top of the H.
+    pub(crate) fn path_align_heights(&self) -> PathAlignHeights {
+        *self.path_align.get_or_init(|| {
+            use skrifa::raw::TableProvider;
+            let em = self.upem;
+            let top = self.em_box_top().unwrap_or(0.88);
+            let bottom =
+                self.skrifa().and_then(|f| f.head().ok()).map(|h| f64::from(h.y_min()) / em).filter(|b| b.is_finite() && *b <= 0.0 && *b > -4.0);
+            // Measured from the baseline to the top of the H, as a cap height is, wherever its ink starts.
+            let cap = self.glyph_ink('H').map(|(_, top)| top / em).or_else(|| self.os2_cap_height()).filter(|c| c.is_finite() && *c < 2.0);
+            PathAlignHeights {
+                top,
+                bottom: bottom.unwrap_or(-self.descent / em),
+                center: cap.map_or(top - 0.5, |cap| (cap * 1000.0).round() / 2000.0),
+            }
+        })
+    }
+
+    /// The top of the face's em box, in ems above the baseline. A `BASE` table with an `ideo`
+    /// baseline gives it: its `idtp`, else one em above `ideo`. In a face whose OS/2 code pages
+    /// include Chinese, Japanese or Korean, it is the typographic ascender of the typographic box
+    /// (else, in a TrueType face, of the `hhea` box) when that box holds the ink of the first of 永,
+    /// 鬱, 곬 and ・ the face has, and is one em tall or leaves equal margins above and below the
+    /// ink; a face with none of them needs the box to be one em tall. Else it is the top of a ┼
+    /// one em tall, else the top of an em box centered on the ink. In any other face the em box is
+    /// centered on the cap height: the OS/2 value, else the lower of the tops of H and O in whole
+    /// thousandths of an em. `None` when none of these applies.
+    pub(crate) fn em_box_top(&self) -> Option<f64> {
+        use skrifa::raw::TableProvider;
+        let f = self.skrifa()?;
+        let em = self.upem;
+        let sane = |v: f64| (v.is_finite() && v.abs() < 4.0).then_some(v);
+        // A roman baseline below the ideographic one is a damaged table: the baselines are ignored.
+        if let Some(h) = f.base().ok().and_then(|b| b.horiz_axis()).and_then(Result::ok).and_then(base_values)
+            && let Some(&ideo) = h.get(b"ideo")
+            && h.get(b"romn").is_none_or(|&romn| romn >= ideo)
+        {
+            return sane(h.get(b"idtp").copied().unwrap_or(ideo + em) / em);
+        }
+        // ulCodePageRange1 bits 17 to 21: JIS/Japan, Chinese Simplified, Korean Wansung, Chinese
+        // Traditional and Korean Johab.
+        let cjk = f.os2().ok().and_then(|o| o.ul_code_page_range_1()).is_some_and(|r| r & (0b1_1111 << 17) != 0);
+        if !cjk {
+            let lower_top = || {
+                let ((_, h), (_, o)) = (self.glyph_ink('H')?, self.glyph_ink('O')?);
+                Some((h.min(o) / em * 1000.0).round() / 1000.0)
+            };
+            let cap = self.os2_cap_height().or_else(lower_top).filter(|c| c.is_finite() && *c > 0.0 && *c < 2.0)?;
+            return Some((cap + 1.0) * 0.5);
+        }
+        // Heights in 65,536ths of an em, as the em box is kept.
+        let units = |v: f64| (v / em * 65536.0).round();
+        let ink = EM_BOX_IDEOGRAPHS.into_iter().find_map(|c| self.glyph_ink(c));
+        // A variable font's MVAR table moves the OS/2 typographic ascender (`hasc`) and descender
+        // (`hdsc`); it has no tags for the `hhea` ascender and descender, which do not vary:
+        // https://learn.microsoft.com/en-us/typography/opentype/spec/mvar
+        let varied = |tag: &[u8; 4]| {
+            f.mvar().ok().and_then(|m| m.metric_delta(skrifa::Tag::new(tag), self.location().coords()).ok()).map_or(0.0, |d| d.to_f64())
+        };
+        let typo = f
+            .os2()
+            .ok()
+            .map(|o| (f64::from(o.s_typo_ascender()) + varied(b"hasc"), f64::from(o.s_typo_descender()) + varied(b"hdsc")))
+            .filter(|(ascent, descent)| ascent > descent)
+            .or_else(|| {
+                let truetype = f.table_data(skrifa::Tag::new(b"glyf")).is_some();
+                f.hhea().ok().filter(|_| truetype).map(|h| (f64::from(h.ascender().to_i16()), f64::from(h.descender().to_i16())))
+            })
+            .filter(|(ascent, descent)| ascent > descent);
+        if let Some((ascent, descent)) = typo {
+            let one_em = units(ascent - descent) == 65536.0;
+            let holds = match ink {
+                None => one_em,
+                Some((lo, hi)) => hi <= ascent && lo >= descent && (one_em || units((ascent - hi) - (lo - descent)).abs() <= 197.0),
+            };
+            if holds {
+                return sane(ascent / em);
+            }
+        }
+        if let Some((lo, hi)) = self.glyph_ink(EM_BOX_CROSS)
+            && (65535.0..=65537.0).contains(&units(hi - lo))
+        {
+            return sane(hi / em);
+        }
+        ink.and_then(|(lo, hi)| sane((lo + hi) / em * 0.5 + 0.5))
+    }
+
+    /// The bottom and top of the ink of `c`'s glyph, in font units; `None` when the face has no
+    /// glyph for it, or the glyph has no ink.
+    fn glyph_ink(&self, c: char) -> Option<(f64, f64)> {
+        let g = self.glyph_for(c);
+        if g == 0 {
+            return None;
+        }
+        let b = self.skrifa()?.glyph_metrics(Size::unscaled(), self.location()).bounds(GlyphId::new(g))?;
+        Some((f64::from(b.y_min), f64::from(b.y_max))).filter(|(lo, hi)| hi > lo)
+    }
+
+    /// The cap height of the OS/2 table, in ems; `None` without one.
+    fn os2_cap_height(&self) -> Option<f64> {
+        self.skrifa()?.metrics(Size::unscaled(), self.location()).cap_height.map(|c| f64::from(c) / self.upem).filter(|c| *c > 0.0)
     }
 
     /// The height of the face that a font size measures with `reference`, in ems: 1 for the em
@@ -500,6 +894,12 @@ impl FontFace {
     pub fn path(&self) -> Option<&std::path::Path> {
         self.path.as_deref()
     }
+    /// Is the face's file unchanged since the face was read from it: the same size and
+    /// modification time, as [`FontDb::load_read_face`] requires? True for a face without a file or
+    /// without a stamp.
+    pub fn file_unchanged(&self) -> bool {
+        stamp_current(self.path.as_deref(), self.file_stamp)
+    }
     /// The bytes of the face's font file (a collection holds several faces).
     pub fn file_data(&self) -> &[u8] {
         self.data()
@@ -532,9 +932,68 @@ impl FontFace {
             }
         }
     }
+    /// The other PostScript names of a font built from several of a file's fonts
+    /// ([`crate::build_merged_file_font`]); none for a font built from one.
+    pub fn merged_postscript_names(&self) -> Vec<String> {
+        let Some(f) = self.skrifa() else { return vec![] };
+        (crate::file_font::MERGED_NAME_ID..)
+            .take(crate::file_font::MAX_MERGED_NAMES)
+            .map_while(|id| localized(&f, StringId::new(id)).into_iter().map(|(_, name)| name).next())
+            .collect()
+    }
     /// Are the face's outlines TrueType (`glyf`), not PostScript (`CFF `)?
     pub fn is_truetype(&self) -> bool {
         use skrifa::raw::TableProvider;
         self.skrifa().is_some_and(|f| f.glyf().is_ok())
+    }
+    /// The kind of outlines the face's glyphs are drawn from ([`outline_format_of`]).
+    pub fn outline_format(&self) -> Option<OutlineFormat> {
+        self.skrifa().and_then(|f| outline_format_of(&f))
+    }
+}
+
+/// The kind of outlines a face's glyphs are drawn from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OutlineFormat {
+    /// Quadratic outlines in a `glyf` table.
+    TrueType,
+    /// PostScript outlines in a `CFF ` or `CFF2` table.
+    Cff,
+}
+
+/// The kind of outlines `font`'s glyphs are drawn from: TrueType when it has a `glyf` table, else
+/// CFF when it has a `CFF ` or `CFF2` table. None for a font with neither (outlines in `VARC`
+/// alone, color bitmaps only).
+pub(crate) fn outline_format_of(font: &skrifa::FontRef<'_>) -> Option<OutlineFormat> {
+    let has = |tag: &[u8; 4]| font.table_data(skrifa::Tag::new(tag)).is_some();
+    if has(b"glyf") {
+        Some(OutlineFormat::TrueType)
+    } else if has(b"CFF ") || has(b"CFF2") {
+        Some(OutlineFormat::Cff)
+    } else {
+        None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The outline format comes from the tables the font holds.
+    #[test]
+    fn outline_format_follows_the_outline_tables() {
+        let format = |tables: &[(&[u8; 4], &[u8])]| {
+            let font = crate::fontdb::sfnt_of(tables).unwrap_or_default();
+            outline_format_of(&skrifa::FontRef::new(&font).unwrap())
+        };
+        let table = [0_u8; 4];
+        assert_eq!(format(&[(b"glyf", &table), (b"loca", &table)]), Some(OutlineFormat::TrueType));
+        assert_eq!(format(&[(b"CFF ", &table)]), Some(OutlineFormat::Cff));
+        assert_eq!(format(&[(b"CFF2", &table)]), Some(OutlineFormat::Cff));
+        assert_eq!(format(&[(b"VARC", &table)]), None);
+        assert_eq!(format(&[(b"sbix", &table)]), None);
+        // The built-in faces are TrueType.
+        let face = crate::FontDb::global().resolve("Source Sans 3", "Regular").map(|(f, _)| f).unwrap();
+        assert_eq!(face.outline_format(), Some(OutlineFormat::TrueType));
     }
 }

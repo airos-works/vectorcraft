@@ -1,8 +1,8 @@
 //! Symbol editing mode (`symbol.edit`, `symbol.exitEditing`).
 
+use craft_geom::Rect;
 use serde_json::{Value, json};
 use vectorcraft_doc::{Node, NodeKind};
-use vectorcraft_geom::Rect;
 
 use crate::*;
 
@@ -251,6 +251,28 @@ fn redefining_the_symbol_being_edited_leaves_symbol_editing_mode_in_the_same_ste
     let st = s.doc().unwrap();
     assert_eq!(st.isolation, Some(layer));
     assert!(st.doc.symbol_edit.is_some());
+}
+
+/// Redefining the symbol being edited with `keepArt: true` also leaves symbol editing mode in the
+/// same step; the art outside the editing layer stays ordinary art and stays selected, and the
+/// art on the editing layer still can't redefine it.
+#[test]
+fn redefining_the_symbol_being_edited_with_keep_art_leaves_the_art_and_the_mode() {
+    let (mut s, first, second) = two_instances();
+    let other = id(&run(&mut s, "shape.rectangle", json!({"x": 10, "y": 200, "width": 30, "height": 30})));
+    let layer = NodeId(run(&mut s, "symbol.edit", json!({"id": first.0}))["layer"].as_u64().unwrap());
+    let e = s.execute("symbol.update", &json!({"name": "Box", "keepArt": true})).unwrap_err().to_string();
+    assert!(e.contains("can't hold an instance of itself"), "{e}");
+    let steps = s.doc().unwrap().history.undo.len();
+    let r = run(&mut s, "symbol.update", json!({"name": "Box", "ids": [other.0], "keepArt": true}));
+    assert!(r["id"].is_null(), "{r}");
+    let st = s.doc().unwrap();
+    assert!(st.doc.symbol_edit.is_none() && st.isolation.is_none() && st.doc.node(layer).is_none());
+    assert_eq!(st.history.undo.len(), steps + 1);
+    assert!(matches!(st.doc.node(other).map(|n| &n.kind), Some(NodeKind::Path { .. })), "the art stays ordinary art");
+    assert_eq!(st.selection.objects, vec![other], "the art stays selected");
+    assert!(is_instance(&s, first), "the instance editing was entered from is still an instance");
+    assert!(close(bounds(&s, second), Rect::new(285.0, 185.0, 315.0, 215.0)), "{:?}", bounds(&s, second));
 }
 
 #[test]
@@ -699,9 +721,27 @@ fn moving_a_wrap_object_in_the_edit_gives_the_symbol_the_new_text_wrap() {
     run(&mut s, "object.textWrap.make", json!({}));
     run(&mut s, "select.set", json!({"ids": [t.0, r.0]}));
     let instance = id(&run(&mut s, "symbol.new", json!({"name": "Wrapped"})));
-    let symbol_wrap = |s: &Session| wrap_in(&s.doc().unwrap().doc.symbols.iter().find(|x| x.name == "Wrapped").expect("the symbol").art);
-    let entered = symbol_wrap(&s);
-    assert!(!entered.is_empty());
+    fn definition(s: &Session) -> &Node {
+        &s.doc().unwrap().doc.symbols.iter().find(|x| x.name == "Wrapped").expect("the symbol").art
+    }
+    fn check_moved_wrap(art: &Node, original_x: f64) -> Vec<vectorcraft_doc::WrapShape> {
+        let children = art.children().expect("the frame and wrap object");
+        let text = children
+            .iter()
+            .find_map(|n| match &n.kind {
+                NodeKind::Text(t) => Some(t),
+                _ => None,
+            })
+            .expect("area text");
+        let (shape, wrap) = children.iter().find_map(|n| Some((n, n.extras().wrap?))).expect("the wrap object");
+        let mut path = vectorcraft_doc::text::wrap_outline(shape);
+        path.transform(text.xf.inverse());
+        let actual = wrap_in(art);
+        assert_eq!(actual, [vectorcraft_doc::WrapShape { member_ends: Vec::new(), path, wrap }]);
+        assert!(actual[0].path.bounds().unwrap().x0 > original_x + 100.0, "the wrap moved with the object");
+        actual
+    }
+    let original_x = wrap_in(definition(&s))[0].path.bounds().unwrap().x0;
     run(&mut s, "symbol.edit", json!({"id": instance.0}));
     let (layer, rect) = {
         let st = s.doc().unwrap();
@@ -711,10 +751,9 @@ fn moving_a_wrap_object_in_the_edit_gives_the_symbol_the_new_text_wrap() {
     };
     run(&mut s, "select.set", json!({"ids": [rect.0]}));
     run(&mut s, "object.move", json!({"dx": 150, "dy": 0}));
-    let on_layer = wrap_in(s.doc().unwrap().doc.node(layer).unwrap());
-    assert_ne!(on_layer, entered, "the editing layer's text wraps around the moved object");
-    assert_eq!(symbol_wrap(&s), on_layer);
-    // Leaving keeps it.
+    // The placed layer and the definition compute their wrap outlines in their own coordinates.
+    check_moved_wrap(s.doc().unwrap().doc.node(layer).unwrap(), original_x);
+    let stored = check_moved_wrap(definition(&s), original_x);
     run(&mut s, "symbol.exitEditing", json!({}));
-    assert_eq!(symbol_wrap(&s), on_layer);
+    assert_eq!(wrap_in(definition(&s)), stored);
 }

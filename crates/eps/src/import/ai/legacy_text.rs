@@ -2,21 +2,32 @@
 //! text paths (`a b c d tx ty startPt Tp`, an area's frame, one for each linked area, or the path
 //! type runs along, `TP`), the modal character and paragraph attributes
 //! (`Tr Tf Ts Tz Tt TA Tl Ta Ti`, and §15.4.7 and §22's letter and word spacing `TC TW`, hanging
-//! punctuation `Tq`, hyphenation `Th` and tab stops `Xb Xe XB`), the paint style, and the characters (`Tx`, `Tj`,
-//! overflow `TX`; `\r` ends a paragraph). Type set in rendering modes 4 to 7 is a mask (§5.7): the
+//! punctuation `Tq`, hyphenation `Th` and tab stops `Xb Xe XB`, and §15.3.4's writing direction `TV`,
+//! Roman character rotation `Tv`, Kumi blocks `Ty TY` and binding punctuation `Tg`, and §22.6's
+//! hyphenation language `XL`), the paint style, the characters (`Tx`, `Tj`, overflow `TX`; `\r` ends
+//! a paragraph), manual kerning pairs (`Tk`, overflow `TK`) and discretionary hyphens (`T+`, `T-`,
+//! read as soft hyphens). The line breaking value `TG` and the Japanese layout rules `Xu` (`Tu`) are
+//! not kept: a visible text object read while one is set gives a warning. Type set in rendering modes 4 to 7 is a mask (§5.7): the
 //! text object clips the objects of its clipping group. Final-form operators (the
 //! computed positions, §15.1) are skipped: the type is laid out again. Strings are decoded by the
 //! encoding pairs of the current font's `TZ`, then by the file's `TE` encoding unless that `TZ`'s
 //! `useDefault` is 0, else as Windows-1252; a re-encoded font `/_name` is the font its `%AI3_BeginEncoding` or `TZ` names
-//! (else `name`).
+//! (else `name`). Strings in a composite font named `base-CMap` (CJK type) whose `TZ` gives no
+//! encoding pairs are decoded by that predefined CMap instead, and the font is `base`.
 
+use std::sync::Arc;
+
+use craft_geom::AnchorKind;
 use kurbo::{Affine, BezPath, ParamCurve, ParamCurveArclen};
 use vectorcraft_color::Paint;
-use vectorcraft_doc::{CharStyle, Justify, NodeKind, ParaStyle, TabAlign, TabStop, TextKind, TextObject, TextRun};
-use vectorcraft_geom::AnchorKind;
+use vectorcraft_doc::{
+    AppearanceItem, Burasagari, CharStyle, FillLayer, Justify, NodeKind, ParaStyle, TabAlign, TabStop, TextKind, TextObject, TextRun,
+};
 
+use super::super::super::predefined_cmap::{self, CMapCodes, composite_font};
 use super::super::obj::V;
 use super::art::path_data;
+use super::containers::close;
 use super::{FLIP, GState, HashSet, Kind, Node, NodeId, Reader};
 use crate::latin;
 
@@ -37,6 +48,8 @@ const MAX_TAB_POSITION: f64 = 100_000.0;
 const MAX_STORY_TABS: usize = 1 << 20;
 /// The warning when [`MAX_STORY_TABS`] leaves tab stops out.
 const TABS_LEFT_OUT: &str = "tab stops past VectorCraft's limits were left out";
+/// A pattern on the frame or path of type that isn't read: that fill or stroke is left out.
+const TYPE_PATH_PATTERN_LEFT_OUT: &str = "pattern fills on the frame or path of type were left out";
 /// Most values read before one operator in a re-encoding section.
 const MAX_ENCODING_VALUES: usize = 1024;
 /// Most text paths read in one text object (its linked areas); the frames of others are left out,
@@ -51,6 +64,17 @@ const LINKED_AREAS_LEFT_OUT: &str = "linked type areas past VectorCraft's limits
 /// The warning when type set in a mask rendering mode can't be a clipping path: type in linked
 /// areas (several frames), in wraparound text or in a compound path doesn't clip.
 const MASK_NOT_CLIPPED: &str = "type used as a mask in linked areas, wraparound text or a compound path doesn't clip";
+/// The warning when `TV` changes after a text object's first character: the object keeps the
+/// direction of that character.
+const DIRECTION_CHANGE_LEFT_OUT: &str = "type that changes writing direction inside a text object opens in the direction of its first character";
+/// The warning when a visible text object is read while a line breaking value (`TG`) is set.
+const LINE_BREAKING_LEFT_OUT: &str = "the Line Breaking setting of legacy type was left out";
+/// The warning when a visible text object is read while Japanese layout rules (`Xu`, `Tu`) are set.
+const JAPANESE_LAYOUT_LEFT_OUT: &str = "the Japanese layout rules of legacy type were left out";
+/// The manual kerning range `text.setRangeStyle` takes, in 1/1000 em.
+const KERNING_RANGE: (f64, f64) = (-1000.0, 10_000.0);
+/// The soft hyphen a discretionary hyphen (`T+`, `T-`) is read as.
+const SOFT_HYPHEN: char = '\u{ad}';
 
 /// A text path (`Tp` … `TP`).
 #[derive(Debug, Default)]
@@ -61,6 +85,13 @@ struct TextPath {
     start: f64,
     /// The frame or path, in art space, and the kind of the anchor each of its segments ends on.
     path: Option<(BezPath, Vec<AnchorKind>)>,
+    /// The fill and stroke the frame or path was painted with (`F`, `S`, `B` and their closing
+    /// forms): the type path's own ([`TextObject::type_path_paint`]). None for `N` and `n`.
+    paint: Option<vectorcraft_doc::Appearance>,
+    /// A requested fill or stroke has an unresolved pattern and no gradient replacing it.
+    unread_paint: bool,
+    /// The operator that painted the frame or path asked for a stroke, read or not.
+    stroked: bool,
 }
 
 /// Paragraphs in a row that start with the same attributes.
@@ -72,6 +103,17 @@ struct ParaRun {
     count: usize,
     /// [`TypeState::tabs_version`] when the last of them started.
     tabs_version: u64,
+}
+
+/// An overflow paragraph break (`(\r) TX`) read before any more type, with the state in force
+/// where it was read.
+#[derive(Debug)]
+struct PendingBreak {
+    /// `TV` at the break.
+    vertical: bool,
+    /// The attributes and [`TypeState::tabs_version`] of the empty paragraph the break ends, when
+    /// it ends one that no character started.
+    para: Option<(ParaStyle, u64)>,
 }
 
 /// A text object being read.
@@ -97,10 +139,17 @@ pub(super) struct LegacyText {
     /// The current paragraph's attributes are in `paras`.
     para_taken: bool,
     /// An overflow paragraph break (`(\r) TX`) not yet followed by type: the story's end.
-    pending_break: bool,
+    pending_break: Option<PendingBreak>,
     /// Characters were set in a mask rendering mode (`Tr` 4 to 7): the text object is a clipping
     /// path (§5.7).
     clips: bool,
+    /// `TV` at its first character: VectorCraft keeps one writing direction for each text object.
+    vertical: bool,
+    /// A later character was set in the other direction.
+    direction_changed: bool,
+    /// A manual kerning value (`Tk`, `TK`) read at the start of a line, in 1/1000 em: the space
+    /// before the next character, which starts the line.
+    kern_before: Option<f64>,
     /// The state when it began (lock, visibility), and whether it began on a `%_` line.
     gs: GState,
     hidden: bool,
@@ -123,6 +172,40 @@ impl LegacyText {
         let style = within_tabs(para, &mut self.tab_stops, &mut self.tabs_left_out);
         self.paras.push(ParaRun { style, count: 1, tabs_version });
     }
+}
+
+/// Add `text` in `style` to `runs`: to the last run when it has that style, else as a new run.
+fn push_run(runs: &mut Vec<TextRun>, text: String, style: CharStyle) {
+    if text.is_empty() {
+        return;
+    }
+    match runs.last_mut() {
+        Some(last) if last.inline.is_none() && last.style == style => last.text.push_str(&text),
+        _ => runs.push(TextRun::new(text, style)),
+    }
+}
+
+/// Give the last character of `runs` the manual kerning `kerning` (None: automatic), in a run of
+/// its own unless its run has one character, which joins the run before it when their styles
+/// match. False when there is no character or the last one ends a paragraph: the kerning is at
+/// the start of a line.
+fn set_last_kerning(runs: &mut Vec<TextRun>, kerning: Option<f64>) -> bool {
+    let Some(last) = runs.last_mut().filter(|r| r.inline.is_none()) else { return false };
+    let Some(c) = last.text.chars().next_back().filter(|&c| c != '\n') else { return false };
+    if last.style.kerning == kerning {
+        return true;
+    }
+    if last.text.len() > c.len_utf8() {
+        last.text.pop();
+        let style = CharStyle { kerning, ..last.style.clone() };
+        runs.push(TextRun::new(c.to_string(), style));
+        return true;
+    }
+    last.style.kerning = kerning;
+    if let Some(one) = runs.pop() {
+        push_run(runs, one.text, one.style);
+    }
+    true
 }
 
 /// Are `a` and `b` the same, leaving their tab stops out?
@@ -176,6 +259,14 @@ pub(super) struct TypeState {
     tabs_version: u64,
     /// `Tr`.
     render: i64,
+    /// `TV`: vertical writing.
+    vertical: bool,
+    /// `TY`: a Kumi block recorded for later use, which horizontal type keeps as its mark.
+    kumi_recorded: bool,
+    /// A line breaking value (`TG`) was read: VectorCraft has no setting for it.
+    line_breaking: bool,
+    /// Japanese layout rules (`Xu`, `Tu`) were read: VectorCraft has no setting for them.
+    japanese_layout: bool,
     /// The encoding strings are in, by code (`TE`); None where it says nothing.
     encoding: Vec<Option<char>>,
     /// Re-encoded fonts' original names (`%AI3_BeginEncoding: _new old`, or `TZ`'s).
@@ -183,8 +274,14 @@ pub(super) struct TypeState {
     /// Re-encoded fonts' own encodings (`TZ`), by the new font's name: what its encoding pairs
     /// change, by code (None where they say nothing), and whether `TE`'s encoding applies to it.
     font_encodings: Vec<(String, Vec<Option<char>>, bool)>,
+    /// The new fonts' names whose `TZ` gives encoding pairs, which no composite font has.
+    paired_fonts: Vec<String>,
     /// The font `Tf` set last, as the file names it.
     font: Option<String>,
+    /// How strings in that font decode, when it is a composite font ([`composite_font`]).
+    cmap: Option<Arc<CMapCodes>>,
+    /// The predefined CMaps read so far, by name (`None` when one couldn't be read).
+    cmaps: Vec<(String, Option<Arc<CMapCodes>>)>,
     /// Between `Xb` and `XB`: the tab stops of the tab definition read so far.
     tabs: Option<Vec<TabStop>>,
     chars: usize,
@@ -197,10 +294,17 @@ impl Default for TypeState {
             para: ParaStyle::default(),
             tabs_version: 0,
             render: 0,
+            vertical: false,
+            kumi_recorded: false,
+            line_breaking: false,
+            japanese_layout: false,
             encoding: vec![None; 256],
             fonts: vec![],
             font_encodings: vec![],
+            paired_fonts: vec![],
             font: None,
+            cmap: None,
+            cmaps: vec![],
             tabs: None,
             chars: 0,
         }
@@ -226,6 +330,9 @@ impl TypeState {
 
     /// A string's bytes, in the current font.
     fn decode(&self, bytes: &[u8]) -> String {
+        if let Some(cmap) = &self.cmap {
+            return cmap.decode(bytes);
+        }
         let own = self.font.as_ref().and_then(|f| self.font_encodings.iter().find(|(n, _, _)| n == f));
         let (own, te) = own.map_or((None, true), |(_, e, te)| (Some(e.as_slice()), *te));
         bytes
@@ -239,6 +346,16 @@ impl TypeState {
                     .unwrap_or_else(|| latin::decode(b))
             })
             .collect()
+    }
+
+    /// How strings in a font with predefined CMap `cmap` decode; `None` when the CMap can't be read.
+    fn cmap_codes(&mut self, cmap: &str) -> Option<Arc<CMapCodes>> {
+        if let Some((_, codes)) = self.cmaps.iter().find(|(n, _)| n == cmap) {
+            return codes.clone();
+        }
+        let codes = predefined_cmap::codes(cmap).map(Arc::new);
+        self.cmaps.push((cmap.to_string(), codes.clone()));
+        codes
     }
 }
 
@@ -316,6 +433,9 @@ impl Reader<'_> {
         let pairs = pairs.iter().rposition(|v| matches!(v, V::Mark)).map_or(pairs, |m| pairs.get(m + 1..).unwrap_or_default());
         let mut table = vec![None; 256];
         encoding_pairs(&mut table, pairs);
+        if pairs.iter().any(|v| matches!(v, V::Name(_))) {
+            st.paired_fonts.push(new.clone());
+        }
         st.font_encodings.push((new.clone(), table, te));
     }
 
@@ -401,27 +521,92 @@ impl Reader<'_> {
         let start = start.filter(|s| s.is_finite() && *s >= 0.0).unwrap_or(0.0);
         t.past_limit |= t.paths.len() >= MAX_TEXT_PATHS;
         if !t.past_limit {
-            t.paths.push(TextPath { matrix, start, path: None });
+            t.paths.push(TextPath { matrix, start, path: None, paint: None, unread_paint: false, stroked: false });
         }
         t.in_path = true;
     }
 
-    /// The path painted (or `TP`, ending the text path): the text path's frame or path.
-    pub(super) fn text_path(&mut self) {
-        let path = std::mem::take(&mut self.path);
+    /// The path painted with `op` (or `TP`, ending the text path, with none): the text path's
+    /// frame or path. Lowercase operators close its last subpath. A fill or stroke it is painted
+    /// with is the type path's own. Pending gradient paint belongs to this path and is consumed here.
+    /// Missing gradients invalidate symbol art; unresolved patterns mark the frame unread.
+    pub(super) fn text_path(&mut self, op: Option<&str>) {
+        let mut path = std::mem::take(&mut self.path);
         let kinds = std::mem::take(&mut self.path_kinds);
+        if op.and_then(|op| op.chars().next()).is_some_and(|c| c.is_ascii_lowercase()) {
+            close(&mut path);
+        }
+        let (fill, stroke) = match op.map(str::to_ascii_lowercase).as_deref() {
+            Some("f") => (true, false),
+            Some("s") => (false, true),
+            Some("b") => (true, true),
+            _ => (false, false),
+        };
+        if let Some(i) = self.instance.take() {
+            self.set_instance(&i);
+        }
+        let (fill_paint, stroke_paint) = (self.pending_fill.take(), self.pending_stroke.take());
+        let missing = self.symbol.as_mut().map_or((false, false), |h| (std::mem::take(&mut h.missing_fill), std::mem::take(&mut h.missing_stroke)));
         self.end_path_quietly();
+        if path.elements().is_empty() {
+            return;
+        }
+        if (missing.0 && fill) || (missing.1 && stroke) {
+            self.left_out_of_symbol();
+        }
+        // A pattern that isn't read leaves its fill or stroke out of the type path.
+        let unread_fill = fill && self.pending_unread_fill && fill_paint.is_none();
+        let unread_stroke = stroke && self.pending_unread_stroke && stroke_paint.is_none();
+        let unread = unread_fill || unread_stroke;
+        let gs = self.gs.clone();
+        let mut items = vec![];
+        if fill && !unread_fill {
+            items.push(AppearanceItem::Fill(FillLayer { overprint: gs.overprint_fill, ..FillLayer::new(fill_paint.unwrap_or(gs.fill.clone())) }));
+        }
+        if stroke && !unread_stroke {
+            items.push(AppearanceItem::Stroke(self.stroke_layer(stroke_paint.unwrap_or(gs.stroke.clone()), &gs)));
+        }
         if let Some(p) = self.text.as_mut().filter(|t| !t.past_limit).and_then(|t| t.paths.last_mut())
             && p.path.is_none()
             && !path.elements().is_empty()
         {
             p.path = Some((path, kinds));
+            p.paint = (!items.is_empty()).then(|| vectorcraft_doc::Appearance { items, ..Default::default() });
+            p.unread_paint = unread;
+            p.stroked = stroke;
+        }
+    }
+
+    /// Add the current stroke to the text path's saved appearance after a gradient fill
+    /// (`1 BB` or `2 BB`), keeping its fill and any stroke already present. Close the saved path's
+    /// last subpath first when `close_path` is true (`2 BB`); preserve its closure for `1 BB`. A
+    /// stroke whose pattern isn't read is left out, and the text path is marked as having unread paint.
+    pub(super) fn stroke_text_path(&mut self, close_path: bool) {
+        let gs = self.gs.clone();
+        let stroke = self.stroke_layer(gs.stroke.clone(), &gs);
+        let unread = self.pending_unread_stroke;
+        // The path was painted (with paint that was read, or a fill whose pattern was left out)
+        // without a stroke, read or left out.
+        if let Some(p) = self.text.as_mut().filter(|t| !t.past_limit).and_then(|t| t.paths.last_mut())
+            && p.path.is_some()
+            && (p.paint.is_some() || p.unread_paint)
+            && !p.stroked
+        {
+            p.stroked = true;
+            if close_path && let Some((path, _)) = p.path.as_mut() {
+                close(path);
+            }
+            if unread {
+                p.unread_paint = true;
+            } else {
+                p.paint.get_or_insert_with(Default::default).items.push(AppearanceItem::Stroke(stroke));
+            }
         }
     }
 
     /// `TP`.
     pub(super) fn end_text_path(&mut self) {
-        self.text_path();
+        self.text_path(None);
         if let Some(t) = self.text.as_mut() {
             t.in_path = false;
         }
@@ -444,12 +629,26 @@ impl Reader<'_> {
                 let Some(at) = vals.iter().position(|v| matches!(v, V::Name(_))) else { return };
                 if let Some(V::Name(name)) = vals.get(at) {
                     st.font = Some(name.clone());
-                    let name =
+                    let full =
                         st.fonts.iter().find(|(new, _)| new == name).map_or_else(|| name.trim_start_matches('_').to_string(), |(_, old)| old.clone());
-                    let (family, style) = super::super::super::text::family_style(&name);
+                    // A font whose `TZ` gives encoding pairs is re-encoded, which a composite font
+                    // can't be; a `TZ` without pairs only names the font.
+                    let reencoded = st.paired_fonts.contains(name);
+                    let (name, cmap) = match composite_font(&full).filter(|_| !reencoded) {
+                        Some((base, cmap)) => (base, st.cmap_codes(cmap)),
+                        None => (full.as_str(), None),
+                    };
+                    st.cmap = cmap;
+                    // The installed face of that PostScript name, as type from a text document
+                    // takes it; else the name split into a family and style.
+                    let text = super::super::super::text::named_font(name, None, None);
+                    let (family, style, version) = text.unwrap_or_else(|| {
+                        let (family, style) = super::super::super::text::family_style(name);
+                        (family, style, None)
+                    });
                     st.style.font_family = family;
                     st.style.font_style = style;
-                    st.style.font_version = None;
+                    st.style.font_version = version;
                 }
                 if let Some(size) = vals.get(at + 1).and_then(V::num).filter(|s| s.is_finite() && *s > 0.0) {
                     st.style.size = size.min(MAX_SIZE);
@@ -534,6 +733,19 @@ impl Reader<'_> {
                     st.para.roman_hanging = on;
                 }
             }
+            // `bindrepeat Tg` (§15.3.4): 1 and 3 turn binding punctuation on, and 0 and 2 turn it
+            // off. VectorCraft's own mapping opens it on as Burasagari's Force setting and off as no
+            // Burasagari. The repeat character (2 and 3) is not kept.
+            "Tg" => {
+                let burasagari = match n0 {
+                    Some(1.0 | 3.0) => Some(Burasagari::Forced),
+                    Some(0.0 | 2.0) => Some(Burasagari::None),
+                    _ => None,
+                };
+                if let Some(b) = burasagari {
+                    st.para.burasagari = b;
+                }
+            }
             // `hyphenate limitHyphLines minLeadHyphen minTailHyphen maxHyphLines Th`, kept to the
             // ranges `text.setFormat` takes.
             "Th" => {
@@ -545,6 +757,31 @@ impl Reader<'_> {
                 h.after_first = letters(lead, 1.0, 15.0);
                 h.before_last = letters(tail, 1.0, 15.0);
                 h.hyphen_limit = if limit { letters(max, 0.0, 25.0) } else { 0 };
+            }
+            // `direction TV` (§15.3.4): 0 horizontal, 1 vertical.
+            "TV" => {
+                if let Some(on) = n0.and_then(flag) {
+                    st.vertical = on;
+                }
+            }
+            // `rotation Tv`: in vertical writing, 0 rotates Roman characters 90 degrees clockwise and
+            // 1 keeps them upright.
+            "Tv" => {
+                if let Some(on) = n0.and_then(flag) {
+                    st.style.standard_vertical_roman = on;
+                }
+            }
+            // `kumi Ty`: 1 begins a Kumi block and 0 ends it.
+            "Ty" => {
+                if let Some(on) = n0.and_then(flag) {
+                    st.style.tate_chu_yoko = on;
+                }
+            }
+            // `kumi TY`: as `Ty`, for a block that does not appear in the set text.
+            "TY" => {
+                if let Some(on) = n0.and_then(flag) {
+                    st.kumi_recorded = on;
+                }
             }
             // A tab definition (§22.6): `numDots numTabs Xb` begins it, each
             // `leader decimal tabType tabPosition Xe` describes one tab stop, and `XB` ends it. The
@@ -578,6 +815,23 @@ impl Reader<'_> {
                     st.tabs_version = st.tabs_version.wrapping_add(1);
                 }
             }
+            // `languageID XL` (§22.6), the hyphenation language: 0 U.S. English (the default
+            // language, none), then U.K. English, French, German, Spanish, Dutch, Italian, Swedish,
+            // Norwegian, Finnish, Danish and Hungarian, as the Character panel's language tags.
+            "XL" => {
+                const TAGS: [&str; 11] = ["en-GB", "fr", "de", "es", "nl", "it", "sv", "nb", "fi", "da", "hu"];
+                match n0 {
+                    Some(0.0) => st.style.language = None,
+                    Some(id) if id.fract() == 0.0 && (1.0..=11.0).contains(&id) => {
+                        st.style.language = TAGS.get(id as usize - 1).map(|t| t.to_string());
+                    }
+                    _ => {}
+                }
+            }
+            // `linebreak TG` and `prop cjkLayout cjkRoman cjkCjk Xu` (`Tu` the same, §22.6). Either
+            // one is set only when its operands are numbers.
+            "TG" => st.line_breaking |= n0.is_some(),
+            "Xu" | "Tu" => st.japanese_layout |= nums::<4>(vals).is_some(),
             _ => {}
         }
     }
@@ -585,15 +839,63 @@ impl Reader<'_> {
     /// `(…) Tx` (`Tj`, overflow `TX`): characters in the current style and paint.
     pub(super) fn text_body(&mut self, w: &str, vals: &[V]) {
         let Some(bytes) = vals.iter().rev().find_map(|v| if let V::Str(s) = v { Some(s.clone()) } else { None }) else { return };
+        if self.text.is_none() {
+            return;
+        }
+        let decoded = self.type_state.decode(&bytes);
+        self.add_chars(w == "TX", decoded);
+    }
+
+    /// `autoKern kernValue Tk` (`TK` in overflow text): the space between the character before it
+    /// and the character after it. With `autoKern` 0 the pair takes `kernValue` in 1/1000 em as
+    /// manual kerning, kept to the range `text.setRangeStyle` takes; with 1 the pair takes the
+    /// automatic kerning. The value is the kerning after the character before it; at the start of
+    /// a line it is the space before the character after it. Operands that are missing, are not
+    /// numbers, or a flag other than 0 and 1 leave the type as it was, and so does a `Tk` outside a
+    /// text object.
+    pub(super) fn text_kern(&mut self, vals: &[V]) {
+        let Some([auto, value]) = nums::<2>(vals) else { return };
+        let Some(auto) = flag(auto) else { return };
+        let Some(t) = self.text.as_mut() else { return };
+        let kerning = (!auto).then(|| value.clamp(KERNING_RANGE.0, KERNING_RANGE.1));
+        let line_start = t.pending_break.is_some() || !set_last_kerning(&mut t.runs, kerning);
+        if line_start {
+            t.kern_before = kerning;
+        }
+    }
+
+    /// `T+` (a discretionary hyphen that doesn't print) or `T-` (`printed`: the character before it
+    /// is a discretionary hyphen that prints, §15.4.10.1): a soft hyphen, which shows as a hyphen
+    /// only where a line breaks at it. A printed hyphen character (`-` or U+2010) before `T-`
+    /// becomes the soft hyphen; else one is added.
+    pub(super) fn discretionary_hyphen(&mut self, printed: bool) {
+        let Some(t) = self.text.as_mut() else { return };
+        if printed
+            && t.pending_break.is_none()
+            && let Some(last) = t.runs.last_mut()
+            && last.inline.is_none()
+            && last.text.ends_with(['-', '\u{2010}'])
+        {
+            last.text.pop();
+            last.text.push(SOFT_HYPHEN);
+            return;
+        }
+        self.add_chars(false, SOFT_HYPHEN.to_string());
+    }
+
+    /// Characters in the current style and paint (`overflow`: read by `TX`).
+    fn add_chars(&mut self, overflow: bool, decoded: String) {
         let st = &mut self.type_state;
         let Some(t) = self.text.as_mut() else { return };
-        let decoded = st.decode(&bytes);
         if decoded.is_empty() {
             return;
         }
         // Overflow text ending the story with a paragraph break (`(\r) TX`) adds no paragraph.
-        if w == "TX" && decoded == "\n" {
-            t.pending_break = true;
+        if overflow && decoded == "\n" {
+            if t.pending_break.is_none() {
+                let para = (!t.para_taken).then(|| (st.para.clone(), st.tabs_version));
+                t.pending_break = Some(PendingBreak { vertical: st.vertical, para });
+            }
             return;
         }
         // As many characters as the file's allowance has left.
@@ -603,8 +905,16 @@ impl Reader<'_> {
         }
         let decoded: String = decoded.chars().take(room).collect();
         st.chars += decoded.chars().count();
+        // A break read before these characters keeps the direction and paragraph attributes it was
+        // read with, and is the story's first character when nothing came before it.
+        let brk = t.pending_break.take();
+        if t.runs.is_empty() {
+            t.vertical = brk.as_ref().map_or(st.vertical, |b| b.vertical);
+        }
+        t.direction_changed |= st.vertical != t.vertical || brk.as_ref().is_some_and(|b| b.vertical != t.vertical);
         let gs = &self.gs;
         let mut style = st.style.clone();
+        style.tate_chu_yoko |= st.kumi_recorded && !t.vertical;
         // Characters in modes 4 to 7 make the whole text object the mask, not each run (§5.7); 7
         // paints nothing, nor does 3 (invisible).
         t.clips |= (4..=7).contains(&st.render);
@@ -620,10 +930,15 @@ impl Reader<'_> {
         (style.stroke_cap, style.stroke_join, style.stroke_miter_limit, style.stroke_dash) = (gs.cap, gs.join, gs.miter, gs.dash.clone());
         (style.overprint_fill, style.overprint_stroke) = (gs.overprint_fill, gs.overprint_stroke);
         let mut text = String::new();
-        if std::mem::take(&mut t.pending_break) {
+        if let Some(brk) = brk {
+            if let Some((mut para, tabs_version)) = brk.para {
+                t.begin_para(&mut para, tabs_version);
+            }
             text.push('\n');
             t.para_taken = false;
         }
+        // Where the characters start in `text`, after a break read before them.
+        let at = text.len();
         for c in decoded.chars() {
             if c != '\n' && !t.para_taken {
                 t.begin_para(&mut st.para, st.tabs_version);
@@ -637,10 +952,19 @@ impl Reader<'_> {
                 t.para_taken = false;
             }
         }
-        match t.runs.last_mut() {
-            Some(last) if last.style == style => last.text.push_str(&text),
-            _ => t.runs.push(TextRun::new(text, style)),
+        // Kerning read at the start of the line is the space before its first character; a
+        // paragraph break there leaves no character for it.
+        let first = decoded.chars().next().filter(|&c| c != '\n');
+        if let (Some(k), Some(c)) = (t.kern_before.take(), first) {
+            let end = at + c.len_utf8();
+            let (rest, after) = (text.split_off(end), CharStyle { kerning_before: k, ..style.clone() });
+            let own = text.split_off(at);
+            push_run(&mut t.runs, text, style.clone());
+            push_run(&mut t.runs, own, after);
+            push_run(&mut t.runs, rest, style);
+            return;
         }
+        push_run(&mut t.runs, text, style);
     }
 
     /// `TO`: the text object ends. Area type with several linked areas becomes one frame for each
@@ -648,7 +972,8 @@ impl Reader<'_> {
     /// area (final-form, §15.1) is laid out again. The frames are added last to first, so the
     /// object's dictionary that follows names the first one ([`Reader::each_linked_frame`]).
     /// Point type is read at its first text path; area type and type on a path at the first one
-    /// that has a frame or path (else at the first one, as point type).
+    /// that has a frame or path (else at the first one, as point type). Unresolved frame paint
+    /// follows ordinary paths' handling for patterns, hidden art, masks, and unread objects.
     pub(super) fn end_text(&mut self, hidden: bool) -> Result<(), String> {
         let Some(mut t) = self.text.take() else { return Ok(()) };
         if t.runs.is_empty() {
@@ -661,13 +986,33 @@ impl Reader<'_> {
         // Area type with linked areas, also when the limits leave one frame of it.
         let linked = t.kind == 1 && (all_areas > 1 || t.past_limit);
         let areas: Vec<&TextPath> = t.paths.iter().filter(|p| p.path.is_some()).take(most).collect();
-        let placed: Vec<(Affine, TextKind)> = match t.kind {
-            1 if areas.len() > 1 => areas.into_iter().map(|p| placed(1, Some(p))).collect(),
-            0 => vec![placed(0, t.paths.first())],
-            kind => vec![placed(kind, areas.first().copied().or(t.paths.first()))],
+        let picked: Vec<(i64, Option<&TextPath>)> = match t.kind {
+            1 if areas.len() > 1 => areas.into_iter().map(|p| (1, Some(p))).collect(),
+            0 => vec![(0, t.paths.first())],
+            kind => vec![(kind, areas.first().copied().or(t.paths.first()))],
         };
+        // Each frame or path keeps the fill and stroke it was painted with.
+        let placed: Vec<(Affine, TextKind, Option<vectorcraft_doc::Appearance>, bool)> = picked
+            .into_iter()
+            .map(|(kind, p)| {
+                let (m, kind) = placed(kind, p);
+                (m, kind, p.and_then(|p| p.paint.clone()), p.is_some_and(|p| p.unread_paint))
+            })
+            .collect();
         if t.kind == 1 && (t.past_limit || all_areas > placed.len()) {
             self.warn(LINKED_AREAS_LEFT_OUT);
+        }
+        if t.direction_changed {
+            self.warn(DIRECTION_CHANGE_LEFT_OUT);
+        }
+        // A copy on `%_` lines is not the type the document shows.
+        if !(t.hidden || hidden) {
+            if self.type_state.line_breaking {
+                self.warn(LINE_BREAKING_LEFT_OUT);
+            }
+            if self.type_state.japanese_layout {
+                self.warn(JAPANESE_LAYOUT_LEFT_OUT);
+            }
         }
         let mut paras = std::mem::take(&mut t.paras);
         if paras.is_empty() {
@@ -679,9 +1024,12 @@ impl Reader<'_> {
         // The tab stops copied into the paragraphs and frames.
         let mut copied = 0;
         let mut nodes = Vec::with_capacity(placed.len());
-        for (m, kind) in placed {
+        for (m, kind, paint, unread) in placed {
             let mut obj = TextObject::point(kurbo::Point::ZERO, "", last_style.clone());
+            // Point type has no type path to paint.
+            obj.type_path_paint = paint.filter(|_| !matches!(kind, TextKind::Point)).map(Box::new);
             obj.kind = kind;
+            obj.vertical = t.vertical;
             obj.xf = to_doc * m * FLIP;
             match story.take() {
                 Some((runs, paras)) => {
@@ -694,12 +1042,12 @@ impl Reader<'_> {
                 }
                 None => obj.set_all_paras(within_tabs(&last_para, &mut copied, &mut t.tabs_left_out)),
             }
-            nodes.push(self.new_node(NodeKind::Text(Box::new(obj)), &t.gs));
+            nodes.push((self.new_node(NodeKind::Text(Box::new(obj)), &t.gs), unread));
         }
         if t.tabs_left_out {
             self.warn(TABS_LEFT_OUT);
         }
-        let frames: Vec<NodeId> = nodes.iter().map(|n| n.id).collect();
+        let frames: Vec<NodeId> = nodes.iter().map(|(n, _)| n.id).collect();
         // Type used as a mask clips the objects of its clipping group, as a `W` path does. A
         // clipping path is one object, and wraparound text and compound paths don't clip their
         // objects with type, so the frames of linked areas and type in those don't clip, with a
@@ -715,7 +1063,7 @@ impl Reader<'_> {
         if t.clips && !can_clip {
             self.warn(MASK_NOT_CLIPPED);
         }
-        for node in nodes.into_iter().rev() {
+        for (node, unread) in nodes.into_iter().rev() {
             if t.clips
                 && can_clip
                 && let Some(f) = self.frames.last_mut()
@@ -723,6 +1071,21 @@ impl Reader<'_> {
                 f.clips.push(f.children.len());
             }
             self.add(node, t.hidden || hidden)?;
+            // A type path fill or stroke whose pattern isn't read is left out with a warning; the
+            // type is kept rather than replaced by page art, which would match only its frame or
+            // path and drop the characters.
+            // In a pattern tile or an opacity mask, the art is incomplete as it is for a path.
+            if unread && self.pattern.is_some() {
+                self.unsupported.insert("pattern fills".into());
+            } else if unread && (((t.hidden || hidden) && !self.in_mask()) || t.gs.hidden || !self.shown()) {
+                self.hidden_unread.insert("pattern fills".into());
+            } else if unread && self.in_mask() {
+                self.unreadable("pattern fills", false);
+            } else if unread {
+                // A symbol's art missing a fill or stroke is not a complete definition.
+                self.left_out_of_symbol();
+                self.warn(TYPE_PATH_PATTERN_LEFT_OUT);
+            }
         }
         if frames.len() > 1 {
             self.doc.text_threads.push(frames);

@@ -1,7 +1,7 @@
 use super::*;
 use crate::testutil::{cx, paint};
+use craft_geom::{PathData, SubPath};
 use vectorcraft_doc::{Appearance, Document, Node, Selection};
-use vectorcraft_geom::{PathData, SubPath};
 
 const NO: Mods = Mods { shift: false, alt: false, cmd: false, ctrl: false, space: false };
 const ALT: Mods = Mods { alt: true, ..NO };
@@ -157,7 +157,13 @@ fn a_press_on_the_first_anchor_closes_the_path() {
     // A drag shapes the closing curve.
     let (c, params) = preview(&t.pointer(&cx, &ev(PointerKind::Drag, 130.0, 100.0, NO)));
     assert_eq!((c.as_str(), params["in"].clone()), ("path.close", json!([70.0, 100.0])));
-    assert_eq!(t.pointer(&cx, &ev(PointerKind::Up, 130.0, 100.0, NO)), vec![Action::Commit]);
+    // Alt pressed mid-drag makes the anchor a corner and keeps its outgoing handle where it was.
+    let (_, params) = preview(&t.pointer(&cx, &ev(PointerKind::Drag, 130.0, 120.0, ALT)));
+    assert_eq!(
+        (params["in"].clone(), params["out"].clone(), params["independent"].clone()),
+        (json!([70.0, 80.0]), json!([100.0, 100.0]), json!(true))
+    );
+    assert_eq!(t.pointer(&cx, &ev(PointerKind::Up, 130.0, 120.0, ALT)), vec![Action::Commit]);
     assert!(!t.drawing, "the path is finished");
 }
 
@@ -301,12 +307,41 @@ fn the_rubber_band_shows_the_next_segment_and_ending_the_path() {
     t.set_option("next", &json!("curved"));
     let band = t.overlays(&cx).into_iter().find_map(|o| if let Overlay::Path { path, .. } = o { Some(path) } else { None }).unwrap();
     assert!(
-        band.elements().iter().any(|e| matches!(e, vectorcraft_geom::PathEl::CurveTo(p1, ..) if (p1.y - 100.0).abs() < 1e-9 && p1.x > 200.0)),
+        band.elements().iter().any(|e| matches!(e, craft_geom::PathEl::CurveTo(p1, ..) if (p1.y - 100.0).abs() < 1e-9 && p1.x > 200.0)),
         "{band:?}"
     );
     assert!(t.key(&cx, ToolKey::Escape, NO).is_empty());
     assert!(t.active(&cx).is_none());
     assert!(t.overlays(&cx).is_empty());
+}
+
+/// With Enable Rubber Band for the Pen off, the preview segment is hidden but Measurement Labels
+/// still shows the readout from the last anchor to the pointer.
+#[test]
+fn the_measurement_label_shows_with_the_rubber_band_off() {
+    let (d, _, s) = doc(line());
+    let p = paint();
+    let on = plain(&d, &s, &p);
+    let off = ToolContext { pen_rubber_band: false, ..plain(&d, &s, &p) };
+    let (from, to) = (Point::new(200.0, 100.0), Point::new(300.0, 160.0));
+    let measure =
+        |o: &[Overlay]| o.iter().filter_map(|o| if let Overlay::Measure { text, .. } = o { Some(text.clone()) } else { None }).collect::<Vec<_>>();
+    let band = |o: &[Overlay]| o.iter().any(|o| matches!(o, Overlay::Path { .. }));
+    let mut t = drawing(&off, from);
+    t.pointer(&off, &ev(PointerKind::Move, to.x, to.y, NO));
+    let o = t.overlays(&off);
+    assert_eq!(measure(&o), vec![off.segment_measure_label(from, to)], "{o:?}");
+    assert!(!band(&o), "{o:?}");
+    let o = t.overlays(&on);
+    assert_eq!(measure(&o), vec![on.segment_measure_label(from, to)], "{o:?}");
+    assert!(band(&o), "{o:?}");
+    for rubber in [true, false] {
+        let quiet = ToolContext { pen_rubber_band: rubber, measurement_labels: false, ..plain(&d, &s, &p) };
+        assert!(measure(&t.overlays(&quiet)).is_empty());
+    }
+    // Hovering exactly on the last anchor measures no segment.
+    t.pointer(&off, &ev(PointerKind::Move, from.x, from.y, NO));
+    assert!(measure(&t.overlays(&off)).is_empty());
 }
 
 #[test]
@@ -328,4 +363,24 @@ fn an_alt_drag_away_from_paths_selects_the_points_inside_a_marquee() {
     t.pointer(&cx, &ev(PointerKind::Drag, 320.0, 150.0, Mods { shift: true, ..ALT }));
     let acts = t.pointer(&cx, &ev(PointerKind::Up, 320.0, 150.0, Mods { shift: true, ..ALT }));
     assert_eq!(acts, [Action::Exec("select.anchorsMany".into(), json!({"items": [{"id": id.0, "anchors": [[0, 2]]}], "mode": "toggle"}))]);
+}
+
+/// The marquee takes the points of a turned blend key where the blend draws them, not where they
+/// are stored.
+#[test]
+fn a_marquee_selects_the_points_of_a_turned_blend_key_where_they_are_drawn() {
+    let (d, _, rows, _) = crate::testutil::doc_with_turned_rows(1);
+    let (s, p) = (Selection::default(), paint());
+    let cx = plain(&d, &s, &p);
+    let marquee = |from: Point, to: Point| {
+        let mut t = SmartPenTool::default();
+        t.pointer(&cx, &ev(PointerKind::Down, from.x, from.y, ALT));
+        t.pointer(&cx, &ev(PointerKind::Drag, to.x, to.y, ALT));
+        t.pointer(&cx, &ev(PointerKind::Up, to.x, to.y, ALT))
+    };
+    // The path's right end, stored at (130, 90), is drawn at (110, 130).
+    let drawn = marquee(Point::new(60.0, 125.0), Point::new(140.0, 135.0));
+    assert_eq!(drawn, [Action::Exec("select.anchorsMany".into(), json!({"items": [{"id": rows[0].0, "anchors": [[0, 1]]}], "mode": "set"}))]);
+    let stored = marquee(Point::new(125.0, 60.0), Point::new(135.0, 95.0));
+    assert_eq!(stored, [Action::Exec("select.none".into(), json!({}))]);
 }

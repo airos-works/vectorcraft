@@ -8,17 +8,20 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use crate::tablet::PenSample;
+use craft::ui::runtime::env::WindowKey;
+use craft::ui::runtime::pen::PenSource as StylusFeed;
+use craft::ui::shell::{WindowDialogs, embed};
 use egui::{ViewportCommand, ViewportId};
 use vectorcraft_engine::Session;
 use vectorcraft_engine::file_access::{self, AutomationRoots};
-use vectorcraft_ui_egui::stylus::{PenSample, StylusFeed};
-use vectorcraft_ui_egui::{UiState, VectorcraftApp};
+use vectorcraft_ui_egui::{AppSettings, VectorcraftApp};
 
 use crate::host::{self, RawEvent, kind};
 use crate::platform::Haiku;
 use crate::services::{self, LOG};
 use crate::viewports::{Viewports, WindowInput};
-use crate::{control_server, prefs, prefs_dir};
+use crate::{prefs, prefs_dir};
 
 pub struct Shell {
     app: VectorcraftApp,
@@ -28,6 +31,12 @@ pub struct Shell {
     root: i32,
     /// The pen tablet's samples, the app's stylus feed too.
     stylus: StylusFeed,
+    settings: craft::settings::SharedSettings<AppSettings>,
+    unsaved: prefs::Unsaved,
+    window: Option<WindowGeometry>,
+    file_service: Arc<craft::dialogs::service::FileService>,
+    panels: craft::dialogs::service::FilePanels,
+    _listening: Option<craft::automation::server::Listening>,
     /// The pen's last sample, while the last mouse event was a pen's.
     pen: Option<PenSample>,
     /// Native menu clicks for its backend (`native_menu.rs`).
@@ -54,26 +63,60 @@ impl Shell {
         ctx: egui::Context,
         root: i32,
         ui_scale: f32,
-        saved: Option<UiState>,
+        saved: Option<WindowGeometry>,
         files: Vec<String>,
-        control_port: Option<u16>,
+        control: Option<(u16, String)>,
         roots: Option<Arc<AutomationRoots>>,
     ) -> Result<Self, String> {
         let dev = host::device_scale();
         let viewports = Viewports::new(&ctx, Haiku::new()?, root, ui_scale * dev, dev);
-        VectorcraftApp::install_ime_reset_hooks(&ctx);
+
         let mut session = Session::new();
         // The profiles loaded before come back before the preferences name any of them.
         prefs_dir::attach_profile_store(&mut session);
+        prefs_dir::attach_new_doc_profiles(&mut session);
         prefs_dir::attach_plugin_store(&mut session);
-        let stylus = StylusFeed::on_ui_thread();
-        let mut app = VectorcraftApp::new(session, services::native(&ctx, stylus.clone()));
-        // A package: SoftwareUpdater updates it (craft-update has no air/OS release to offer).
+        prefs_dir::attach_color_settings(&mut session);
+        prefs_dir::attach_scripts_dir(&mut session);
+        prefs_dir::attach_startup_scripts_dir(&mut session);
+        prefs_dir::attach_metadata_templates_dir(&mut session);
+        prefs_dir::attach_proof_setups(&mut session);
+        prefs_dir::attach_script_data(&mut session);
+        let (settings, report) = prefs::open_store();
+        let unsaved = prefs::Unsaved::new(&report);
+        let stylus = StylusFeed::default();
+        let mut services = services::native();
+        let spec = craft::ui::InstallSpec::new(craft::host::target::ShellInfo::current(), Arc::new(craft::window::system::SystemWindows));
+        let spec = vectorcraft_ui_egui::stylus::share_pen(spec, &mut services, Some(stylus.clone()));
+        let mut app = VectorcraftApp::new(session, services);
+        prefs::load_prefs(&mut app, &settings);
+        let repaint = ctx.clone();
+        let (file_service, panels) = craft::dialogs::service::FileService::new(craft::host::Wake::new(move || repaint.request_repaint()));
+        let file_service = Arc::new(file_service.with_last_folders(app.ui.last_folders.clone()));
+        let host = craft::host::Host::builder(craft::host::AppInfo {
+            id: vectorcraft_ui_egui::os_window::SETTINGS_APP_ID,
+            name: vectorcraft_ui_egui::os_window::name(),
+            version: vectorcraft_ui_egui::os_window::version(),
+        })
+        .i18n(vectorcraft_ui_egui::i18n::shared())
+        .settings(Arc::new(settings.clone()))
+        .files(file_service.clone())
+        .build();
+        let fonts = vectorcraft_ui_egui::configure_ui_fonts(&ctx, app.ui_language(), None);
+        VectorcraftApp::install_failed_copy_pastes(&ctx);
+        vectorcraft_ui_egui::panels::properties::install_tool_draft_input(&ctx);
+        embed::install(&ctx, spec, &fonts).map_err(|e| e.to_string())?;
+        egui_extras::install_image_loaders(&ctx);
+        host.clone().install(&ctx);
+        app.host = Arc::new(host);
+        app.adopt_context(&ctx);
         app.set_startup_update_check(false);
-        prefs::load_prefs(&mut app, saved);
         prefs_dir::attach_pdf_preset_store(&mut app.session);
+        prefs_dir::attach_custom_dictionary(&mut app.session);
+        prefs_dir::attach_arrowheads(&mut app.session);
+        prefs_dir::attach_bevels(&mut app.session);
         // The user's libraries live next to the preferences, as in the desktop app.
-        let beside = |name: &str| prefs::prefs_path().and_then(|p| Some(p.parent()?.join(name).to_string_lossy().to_string()));
+        let beside = |name: &str| prefs_dir::prefs_dir().map(|p| p.join(name).to_string_lossy().to_string());
         app.session.swatch_libraries.set_user_dir(beside("Swatches"));
         app.session.style_libraries.set_user_dir(beside("Graphic Styles"));
         app.session.symbol_libraries.set_user_dir(beside("Symbols"));
@@ -86,12 +129,15 @@ impl Shell {
             app.session.recovery.set_default_folder(beside("Data Recovery"));
         }
         // The window has the system's title bar.
-        app.custom_titlebar = false;
+        app.desktop_keeps_frame = true;
         let adapter = viewports.platform(|p| p.adapter());
         app.graphics_adapter = Some(adapter.clone().unwrap_or_else(|| "software rasteriser (CPU)".into()));
         log::info!(target: LOG, "rendering with {}", app.graphics_adapter.as_deref().unwrap_or_default());
-        if let Some(port) = control_port {
-            let rx = control_server::start(port, ctx.clone());
+        let mut listening = None;
+        if let Some((port, token)) = control {
+            let (rx, server) =
+                craft::automation::server::listen(port, token, craft::ui::runtime::windows::WindowHost::of(&ctx)).map_err(|e| e.to_string())?;
+            listening = Some(server);
             app = app.with_control(rx).with_automation_roots(roots.clone());
             if let Some(roots) = &roots {
                 file_access::confine_process(roots.clone());
@@ -101,7 +147,7 @@ impl Shell {
         let menu_clicks = crate::native_menu::Clicks::default();
         if std::env::var("VECTORCRAFT_NATIVE_MENU").as_deref() != Ok("0") {
             let backend = crate::native_menu::HaikuMenu::new(crate::native_menu::HostSink, menu_clicks.clone());
-            app.services.native_menu = Some(vectorcraft_ui_egui::native_menu::NativeMenu::new(Box::new(backend)));
+            app.services.native_menu = Some(craft::menu::NativeMenu::new(Box::new(backend)));
         }
         file_access::unconfined(|| crate::open_files(&mut app, files));
         Ok(Self {
@@ -110,6 +156,12 @@ impl Shell {
             viewports,
             root,
             stylus,
+            settings,
+            unsaved,
+            panels,
+            file_service,
+            window: saved,
+            _listening: listening,
             pen: None,
             menu_clicks,
             ui_scale,
@@ -168,9 +220,9 @@ impl Shell {
             crate::tablet::Update::Pen(sample) => {
                 self.pen = Some(sample);
                 if ev.kind == kind::MOUSE_MOVED {
-                    self.stylus.set_move(sample);
+                    self.stylus.set(Some(sample.reading()));
                 } else {
-                    self.stylus.set_sample(Some(sample));
+                    self.stylus.set(Some(sample.reading()));
                 }
             }
             crate::tablet::Update::Keep => {
@@ -180,12 +232,12 @@ impl Shell {
                     && let Some(touch) = crate::tablet::contact(self.pen)
                 {
                     self.pen = Some(touch);
-                    self.stylus.set_sample(Some(touch));
+                    self.stylus.set(Some(touch.reading()));
                 }
             }
             crate::tablet::Update::Mouse => {
                 if self.pen.take().is_some() {
-                    self.stylus.set_sample(None);
+                    self.stylus.set(None);
                 }
             }
         }
@@ -217,16 +269,9 @@ impl Shell {
                     self.activate = true;
                     self.viewports.request(ViewportId::ROOT, Duration::ZERO);
                 }
+                kind::SCREEN_PICK => services::pick_answer(ev.id, ev.x != 0.0, ev.buttons as u32),
                 kind::MENU => {
                     self.menu_clicks.borrow_mut().push(ev.id);
-                    self.viewports.request(ViewportId::ROOT, Duration::ZERO);
-                }
-                kind::SCREEN_PICK => {
-                    services::pick_answer(ev.id, ev.x != 0.0, ev.buttons as u32);
-                    self.viewports.request(ViewportId::ROOT, Duration::ZERO);
-                }
-                kind::DIALOG_ANSWER => {
-                    services::answer(ev.id, ev.x != 0.0, &text);
                     self.viewports.request(ViewportId::ROOT, Duration::ZERO);
                 }
                 kind::COLORS => {
@@ -270,7 +315,11 @@ impl Shell {
         }
         // Where a finger draws on the canvas (Mobile Kit's direct touch), when that changed.
         let k = self.ctx.pixels_per_point() / self.dev;
-        let rect = self.app.mobile.direct_rect().map(|r| [(r.min.x * k).round(), (r.min.y * k).round(), (r.max.x * k).round() - 1.0, (r.max.y * k).round() - 1.0]);
+        let rect = self
+            .app
+            .mobile
+            .direct_rect()
+            .map(|r| [(r.min.x * k).round(), (r.min.y * k).round(), (r.max.x * k).round() - 1.0, (r.max.y * k).round() - 1.0]);
         if rect != self.direct {
             self.direct = rect;
             host::direct_touch(self.root, rect);
@@ -304,8 +353,8 @@ impl Shell {
             ctx.send_viewport_cmd(ViewportCommand::Focus);
         }
         file_access::unconfined(|| self.app.tick(ctx));
-        self.app.finish_ime_logic(ctx);
-        track_window(ctx, &mut self.app.ui.window);
+        file_access::unconfined(|| embed::logic(ctx, || self.app.close_decision()));
+        track_window(ctx, &mut self.window);
         if self.app.ui.status == "quit" {
             ctx.send_viewport_cmd(ViewportCommand::Close);
         }
@@ -316,7 +365,8 @@ impl Shell {
     fn frame(&mut self) {
         self.check_gpu();
         let Some(mut raw) = self.viewports.root_input() else { return };
-        file_access::unconfined(|| self.app.raw_input_hook(&self.ctx, &mut raw));
+        file_access::unconfined(|| self.app.raw_input(&self.ctx, &mut raw));
+        file_access::unconfined(|| embed::before_input(&self.ctx, |out| self.app.frame_input(out)));
         let closing = raw.viewport().close_requested();
         let ctx = self.ctx.clone();
         let t0 = Instant::now();
@@ -326,16 +376,17 @@ impl Shell {
             file_access::unconfined(|| self.app.ui(ui));
             // Preferences are written when confirmed, and the UI settings every few seconds when
             // they changed, as the desktop app does (#1747, #4625).
-            if self.app.take_prefs_changed() {
-                file_access::unconfined(|| prefs::save_prefs(&self.app));
-            } else {
-                file_access::unconfined(|| prefs::save_prefs_soon(&self.app));
-            }
+            WindowDialogs::of(&ctx, &WindowKey::main()).with(|dialogs| self.panels.pump_with::<PanelParent>(dialogs, None));
+            let mut folders = self.file_service.last_folders();
+            folders.retain(|_, folder| folder.to_str().is_some());
+            self.app.ui.last_folders = folders;
+            file_access::unconfined(|| prefs::save_tick(&mut self.app, &self.settings, &mut self.unsaved, Instant::now()));
         });
         let t1 = Instant::now();
         // The main window's close button, Close or Quit: the app asks about unsaved documents
         // and cancels the close while it does (`CancelClose`), as eframe honours.
-        let cancelled = out.viewport_output.get(&ViewportId::ROOT).is_some_and(|vp| vp.commands.iter().any(|c| matches!(c, ViewportCommand::CancelClose)));
+        let cancelled =
+            out.viewport_output.get(&ViewportId::ROOT).is_some_and(|vp| vp.commands.iter().any(|c| matches!(c, ViewportCommand::CancelClose)));
         if closing && !cancelled {
             self.quit = true;
         }
@@ -349,14 +400,19 @@ impl Shell {
     /// What quitting does besides closing the windows (`on_exit` in the desktop app).
     pub fn finish(&mut self) {
         vectorcraft_ui_egui::background::wait_all(&mut self.app);
-        file_access::unconfined(|| prefs::save_prefs(&self.app));
+        file_access::unconfined(|| {
+            prefs::flush(&self.app, &self.settings, &mut self.unsaved);
+            if let Some(window) = self.window {
+                window.save();
+            }
+        });
     }
 }
 
 /// The main window's size and maximized state for the preferences (`UiState::window`), as the
 /// desktop app's `window::track` keeps them: in points at 100 % interface zoom. Haiku centres the
 /// window when it opens, so no position is kept.
-fn track_window(ctx: &egui::Context, geometry: &mut Option<vectorcraft_ui_egui::state::WindowGeometry>) {
+fn track_window(ctx: &egui::Context, geometry: &mut Option<WindowGeometry>) {
     let zoom = ctx.zoom_factor();
     ctx.input(|i| {
         let v = i.viewport();
@@ -370,18 +426,26 @@ fn track_window(ctx: &egui::Context, geometry: &mut Option<vectorcraft_ui_egui::
             return;
         }
         let Some(inner) = v.inner_rect else { return };
-        *geometry = Some(vectorcraft_ui_egui::state::WindowGeometry { pos: None, size: [inner.width() * zoom, inner.height() * zoom], maximized: false });
+        *geometry = Some(WindowGeometry { size: [inner.width() * zoom, inner.height() * zoom], maximized: false });
     });
 }
 
 /// A native event that happened in a window, as that window's input.
 fn window_input<'a>(ev: &RawEvent, text: &'a str) -> Option<WindowInput<'a>> {
     Some(match ev.kind {
-        kind::MOUSE_MOVED | kind::MOUSE_DOWN | kind::MOUSE_UP => WindowInput::Pointer { x: ev.x, y: ev.y, buttons: ev.buttons, modifiers: ev.modifiers },
+        kind::MOUSE_MOVED | kind::MOUSE_DOWN | kind::MOUSE_UP => {
+            WindowInput::Pointer { x: ev.x, y: ev.y, buttons: ev.buttons, modifiers: ev.modifiers }
+        }
         kind::POINTER_GONE => WindowInput::PointerGone,
         // A wheel's whole steps, or (`repeat` 1) a touchpad's scroll gesture with its unrounded
         // steps and its phase in `clicks` (`host.cpp`).
-        kind::WHEEL => WindowInput::Wheel { dx: ev.dx, dy: ev.dy, modifiers: ev.modifiers, gesture: (ev.repeat != 0).then_some(ev.clicks), pixels: ev.repeat == 2 },
+        kind::WHEEL => WindowInput::Wheel {
+            dx: ev.dx,
+            dy: ev.dy,
+            modifiers: ev.modifiers,
+            gesture: (ev.repeat != 0).then_some(ev.clicks),
+            pixels: ev.repeat == 2,
+        },
         kind::KEY_DOWN | kind::KEY_UP => {
             WindowInput::Key { pressed: ev.kind == kind::KEY_DOWN, code: ev.key, raw_char: ev.raw_char, modifiers: ev.modifiers, text }
         }
@@ -403,4 +467,42 @@ fn window_input<'a>(ev: &RawEvent, text: &'a str) -> Option<WindowInput<'a>> {
         },
         _ => return None,
     })
+}
+
+#[derive(Clone, Copy, serde::Serialize, serde::Deserialize)]
+pub struct WindowGeometry {
+    pub size: [f32; 2],
+    pub maximized: bool,
+}
+impl WindowGeometry {
+    fn path() -> Option<PathBuf> {
+        prefs::prefs_enabled().then(prefs_dir::prefs_dir).flatten().map(|d| d.join("haiku-window.json"))
+    }
+    pub fn read() -> Option<Self> {
+        serde_json::from_slice(&std::fs::read(Self::path()?).ok()?).ok()
+    }
+    fn save(&self) {
+        if let Some(path) = Self::path()
+            && let Ok(bytes) = serde_json::to_vec(self)
+        {
+            let _ = std::fs::write(path, bytes);
+        }
+    }
+}
+
+// The Be file panel runs in a separate application. It has no parent window handle.
+#[cfg(target_os = "haiku")]
+struct PanelParent;
+
+#[cfg(target_os = "haiku")]
+impl raw_window_handle::HasWindowHandle for PanelParent {
+    fn window_handle(&self) -> Result<raw_window_handle::WindowHandle<'_>, raw_window_handle::HandleError> {
+        Err(raw_window_handle::HandleError::Unavailable)
+    }
+}
+#[cfg(target_os = "haiku")]
+impl raw_window_handle::HasDisplayHandle for PanelParent {
+    fn display_handle(&self) -> Result<raw_window_handle::DisplayHandle<'_>, raw_window_handle::HandleError> {
+        Err(raw_window_handle::HandleError::Unavailable)
+    }
 }

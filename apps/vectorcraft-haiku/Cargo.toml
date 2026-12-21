@@ -16,6 +16,11 @@ name = "VectorCraft"
 path = "src/main.rs"
 
 [dependencies]
+raw-window-handle = "0.6"
+vectorcraft-tools.workspace = true
+egui_extras.workspace = true
+serde.workspace = true
+craft = { workspace = true, features = ["ui", "platform-clipboard", "dialogs", "automation-agents", "control-agents", "print", "window"] }
 vectorcraft-engine = { workspace = true, features = ["bundled-fonts"] }
 vectorcraft-ui-egui = { workspace = true }
 vectorcraft-text = { workspace = true }

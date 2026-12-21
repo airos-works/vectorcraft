@@ -14,9 +14,13 @@ use super::{ARCLEN_ACCURACY, kink, push_seg, segments, subpaths, tangent};
 
 /// More dashes than this (a tiny pattern on a long path) draws the line solid instead.
 const MAX_DASHES: f64 = 200_000.0;
+/// Pattern entries walked in all (every subpath and every corner restart starts the pattern over, and
+/// zero-length entries cost no path length, so a long pattern is walked in full even on a short
+/// run); past this the line is drawn solid. About 100x what real art needs.
+const MAX_STEPS: f64 = 20_000_000.0;
 /// A pattern whose longest entry is shorter than this can't advance along the path (each entry
 /// ends within the generator's tolerance of where it starts), so it draws the line solid.
-const MIN_ENTRY: f64 = 1e-6;
+pub(crate) const MIN_ENTRY: f64 = 1e-6;
 /// A run between corners shorter than this keeps the pattern's own lengths (too short to fit).
 const MIN_RUN: f64 = 1e-6;
 /// Arc-length tolerance of the generator.
@@ -29,6 +33,8 @@ pub struct Dot {
     pub dir: Vec2,
     /// Fraction of its subpath's length at the dot (where a width profile is read).
     pub t: f64,
+    /// Whether the source subpath was closed.
+    pub closed: bool,
 }
 
 /// A dashed path: the dashes (open subpaths to stroke without a dash pattern) and the dots.
@@ -38,7 +44,18 @@ pub struct Dashed {
     /// For each dash (subpath of `path`, in order), the fractions of its subpath's length where it
     /// starts and ends. The end passes 1 for a dash running on through the start of a closed path.
     pub spans: Vec<(f64, f64)>,
+    /// Whether each dash in `spans` came from a closed source subpath.
+    pub span_closed: Vec<bool>,
     pub dots: Vec<Dot>,
+    /// Source subpath index for each dash in [`Self::spans`] and each dot in [`Self::dots`].
+    pub(crate) span_sub: Vec<usize>,
+    pub(crate) dot_sub: Vec<usize>,
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Dash constructions on this thread.
+    pub(super) static DASH_BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// Apply dash pattern `d` to `bp`. `None` when the pattern is invalid (a negative or non-finite
@@ -69,6 +86,8 @@ pub fn dash_kept(bp: &BezPath, d: &Dash, keep: &dyn Fn(&PathSeg) -> bool) -> Opt
     if !period.is_finite() {
         return None;
     }
+    #[cfg(test)]
+    DASH_BUILDS.with(|builds| builds.set(builds.get() + 1));
     let plans: Vec<Plan> = subpaths(bp)
         .into_iter()
         .map(|(r, closed)| {
@@ -80,6 +99,10 @@ pub fn dash_kept(bp: &BezPath, d: &Dash, keep: &dyn Fn(&PathSeg) -> bool) -> Opt
     if plans.iter().map(|p| p.periods).sum::<f64>() * pat.len() as f64 > MAX_DASHES {
         return None;
     }
+    let restarts = |p: &Plan| p.restart.iter().filter(|r| **r).count() as f64;
+    if plans.iter().map(|p| (p.periods.ceil().max(1.0) + restarts(p)) * pat.len() as f64).sum::<f64>() > MAX_STEPS {
+        return None;
+    }
     // Where an exact pattern starts: `offset` into it.
     let mut off = d.offset.rem_euclid(period);
     let mut ix0 = 0;
@@ -89,8 +112,15 @@ pub fn dash_kept(bp: &BezPath, d: &Dash, keep: &dyn Fn(&PathSeg) -> bool) -> Opt
     }
     let phase = Phase { ix: ix0, rem: pat[ix0] - off, on: ix0 % 2 == 0 };
     let mut out = Dashed::default();
-    for plan in &plans {
-        dash_subpath(&mut out, plan, &pat, phase, keep);
+    // The estimates above trust the fitted scales; this counts the pattern entries actually walked,
+    // so entries that fit down to nothing can't keep a subpath looping.
+    let mut budget = MAX_STEPS as usize;
+    for (sub_ix, plan) in plans.iter().enumerate() {
+        if !dash_subpath(&mut out, plan, &pat, phase, keep, &mut budget) {
+            return None;
+        }
+        out.span_sub.resize(out.spans.len(), sub_ix);
+        out.dot_sub.resize(out.dots.len(), sub_ix);
     }
     Some(out)
 }
@@ -121,6 +151,10 @@ impl Plan {
 
     fn fitted(mut segs: Vec<PathSeg>, mut lens: Vec<f64>, closed: bool, period: f64) -> Self {
         let n = segs.len();
+        // A subpath with no segments (a lone moveto) has no runs to fit.
+        if n == 0 {
+            return Self::exact(segs, lens, closed, period);
+        }
         // Corners: where segments with length meet at a kink (zero-length ones have no direction).
         let live: Vec<usize> = (0..n).filter(|&i| lens[i] > EPS).collect();
         let mut corners: Vec<usize> = live.windows(2).filter(|w| kink(&segs[w[0]], &segs[w[1]])).map(|w| w[1]).collect();
@@ -183,7 +217,8 @@ impl Piece {
     }
 }
 
-fn dash_subpath(out: &mut Dashed, plan: &Plan, pat: &[f64], mut ph: Phase, keep: &dyn Fn(&PathSeg) -> bool) {
+/// Dash one subpath; `false` when `budget` (pattern entries left to walk, shared by all subpaths) runs out.
+fn dash_subpath(out: &mut Dashed, plan: &Plan, pat: &[f64], mut ph: Phase, keep: &dyn Fn(&PathSeg) -> bool, budget: &mut usize) -> bool {
     let first_dot = out.dots.len();
     let total: f64 = plan.lens.iter().sum();
     // Fraction of the subpath's length at `x` along the plan.
@@ -241,9 +276,11 @@ fn dash_subpath(out: &mut Dashed, plan: &Plan, pat: &[f64], mut ph: Phase, keep:
                     }
                 } else {
                     let t = param(seg, len, end);
-                    push_dot(out, first_dot, Dot { at: seg.eval(t), dir: tangent(seg, t), t: frac(acc + end) });
+                    push_dot(out, first_dot, Dot { at: seg.eval(t), dir: tangent(seg, t), t: frac(acc + end), closed: plan.closed });
                 }
             }
+            let Some(rest) = budget.checked_sub(1) else { return false };
+            *budget = rest;
             cuts += 1;
             s = end;
             ph.ix = (ph.ix + 1) % pat.len();
@@ -254,12 +291,12 @@ fn dash_subpath(out: &mut Dashed, plan: &Plan, pat: &[f64], mut ph: Phase, keep:
     }
     // A fitted open path whose pattern starts with a dot ends on one, whatever the rounding.
     if !plan.closed
-        && plan.restart[0]
+        && plan.restart.first().copied().unwrap_or(false)
         && pat[0] <= 0.0
         && let Some(seg) = plan.segs.last()
         && keep(seg)
     {
-        push_dot(out, first_dot, Dot { at: seg.end(), dir: tangent(seg, 1.0), t: 1.0 });
+        push_dot(out, first_dot, Dot { at: seg.end(), dir: tangent(seg, 1.0), t: 1.0, closed: false });
     }
     let ends_on = !cur.segs.is_empty();
     if ends_on {
@@ -273,7 +310,8 @@ fn dash_subpath(out: &mut Dashed, plan: &Plan, pat: &[f64], mut ph: Phase, keep:
             write(&mut out.path, &d.segs);
             out.path.close_path();
             out.spans.push((frac(0.0), frac(0.0) + 1.0));
-            return;
+            out.span_closed.push(true);
+            return true;
         }
         if starts_on && ends_on && dashes.len() > 1 {
             // The dash running through the start point is one dash.
@@ -290,7 +328,9 @@ fn dash_subpath(out: &mut Dashed, plan: &Plan, pat: &[f64], mut ph: Phase, keep:
         write(&mut out.path, &d.segs);
         let t0 = frac(d.start);
         out.spans.push((t0, if total > 0.0 { t0 + (d.end - d.start) / total } else { t0 }));
+        out.span_closed.push(plan.closed);
     }
+    true
 }
 
 /// Add `dot` unless the subpath's last dot (from index `first`) is already there: a run ending on
